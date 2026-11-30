@@ -4,6 +4,7 @@
 #include "etw_collector.h"
 #include "hotkey.h"
 #include "metrics.h"
+#include "overlay_render.h"
 #include "source_selector.h"
 #include "spsc_ring.h"
 
@@ -248,6 +249,69 @@ static void TestDwmStreams() {
     CHECK(f.Process(Ms(5000), 0, 144) == DwmStreamFilter::Result::Accept);
 }
 
+static void TestRendererEquivalence() {
+    std::printf("[overlay renderer: glyph cache == direct GDI]\n");
+    struct Case {
+        const char* name;
+        Config cfg;
+        bool detail;
+        UINT dpi;
+    };
+    std::vector<Case> cases;
+    Config base;
+    cases.push_back({"compact 96dpi", base, false, 96});
+    cases.push_back({"compact 144dpi", base, false, 144});
+    Config d = base;
+    d.compact = false;
+    cases.push_back({"2-line 96dpi", d, true, 96});
+    cases.push_back({"2-line 144dpi", d, true, 144});
+    Config one = d;
+    one.detailLines = 1;
+    one.letterSpacingPx = 3;
+    one.corner = Corner::TopRight;
+    cases.push_back({"1-line spacing right 96dpi", one, true, 96});
+    Config thick = d;
+    thick.outlineSize = 3;
+    thick.bgOpacity = 50;
+    cases.push_back({"2-line outline 3px bg 144dpi", thick, true, 144});
+    Config shadow = base;
+    shadow.outline = OutlineMode::Shadow;
+    shadow.outlineSize = 2;
+    shadow.fontName = L"Segoe UI";
+    shadow.fontWeight = 400;
+    cases.push_back({"shadow Segoe UI 120dpi", shadow, false, 120});
+
+    MetricsSnapshot s;
+    s.hasData = true;
+    s.fps = 144;
+    s.avgMs = 6.9;
+    s.low1Valid = s.low01Valid = true;
+    s.low1 = 118;
+    s.low01 = 94;
+    for (const Case& c : cases) {
+        std::wstring l1, l2;
+        FormatOverlayLines(c.cfg, s, false, &l1, &l2);
+        OverlayRenderer fast, ref;
+        ref.SetGlyphCacheEnabled(false);
+        CHECK(fast.Render(c.cfg, l1, l2, c.dpi));
+        CHECK(ref.Render(c.cfg, l1, l2, c.dpi));
+        CHECK(fast.Width() == ref.Width() && fast.Height() == ref.Height());
+        int maxDiff = 0, diffPx = 0;
+        for (int y = 0; y < ref.Height(); ++y)
+            for (int x = 0; x < ref.Width(); ++x) {
+                const uint32_t a = fast.Pixels()[y * fast.Stride() + x], b = ref.Pixels()[y * ref.Stride() + x];
+                int m = 0;
+                for (int sh = 0; sh < 32; sh += 8) m = std::max(m, std::abs(static_cast<int>((a >> sh) & 0xFF) - static_cast<int>((b >> sh) & 0xFF)));
+                maxDiff = std::max(maxDiff, m);
+                if (m > 2) ++diffPx;
+            }
+        const int total = ref.Width() * ref.Height();
+        std::printf("  %-30s %3dx%-3d max channel diff %3d, pixels diff>2: %d (%.2f%%)\n", c.name, ref.Width(),
+                    ref.Height(), maxDiff, diffPx, 100.0 * diffPx / total);
+        CHECK(diffPx * 1000 <= total * 5); // 0.5% 이하만 (글자 경계가 겹치는 곳의 반올림 차이) 허용
+    }
+}
+
 static void TestHotkeys() {
     std::printf("[hotkeys]\n");
     Hotkey hk;
@@ -365,6 +429,7 @@ int main() {
     TestMetricsGuardsAndGaps();
     TestSelector();
     TestDwmStreams();
+    TestRendererEquivalence();
     TestHotkeys();
     TestConfig();
     TestProviderResolution();

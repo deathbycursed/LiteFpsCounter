@@ -67,9 +67,42 @@ void FormatOverlayLines(const Config& c, const MetricsSnapshot& s, bool idle, st
     *line2 = l2;
 }
 
+namespace {
+
+inline uint8_t Coverage(uint32_t px) {
+    const uint32_t r = (px >> 16) & 0xFF, g = (px >> 8) & 0xFF, b = px & 0xFF;
+    return static_cast<uint8_t>(std::max(r, std::max(g, b)));
+}
+
+// GDI 가 흰 글자를 검정 위에 겹쳐 그릴 때와 같은 누적: 1 - (1-a)(1-b)
+inline uint8_t Screen(uint8_t a, uint8_t b) {
+    return static_cast<uint8_t>(a + b - (a * b + 127) / 255);
+}
+
+// 외곽선/그림자를 만들 때 글자를 겹쳐 그릴 위치들
+template <typename F>
+void ForEachStamp(OutlineMode mode, int ol, F&& f) {
+    if (mode == OutlineMode::Outline) {
+        for (int dy = -ol; dy <= ol; ++dy)
+            for (int dx = -ol; dx <= ol; ++dx)
+                if ((dx || dy) && dx * dx + dy * dy <= ol * ol + ol) f(dx, dy);
+    } else if (mode == OutlineMode::Shadow) {
+        f(ol, ol);
+    }
+}
+
+void PrepareTextDc(HDC dc) {
+    SetBkMode(dc, TRANSPARENT);
+    SetTextColor(dc, RGB(255, 255, 255));
+    SetTextAlign(dc, TA_LEFT | TA_TOP | TA_NOUPDATECP);
+}
+
+} // namespace
+
 OverlayRenderer::OverlayRenderer() { memDC_ = CreateCompatibleDC(nullptr); }
 
 OverlayRenderer::~OverlayRenderer() {
+    ReleaseTileSurface();
     ReleaseSurface();
     if (font_) DeleteObject(font_);
     if (memDC_) DeleteDC(memDC_);
@@ -87,6 +120,7 @@ void OverlayRenderer::EnsureFont(const Config& cfg, UINT dpi) {
     fontSizePt_ = cfg.fontSizePt;
     fontWeight_ = cfg.fontWeight;
     fontName_ = cfg.fontName;
+    ++fontGen_;
 }
 
 bool OverlayRenderer::EnsureSurface(int w, int h) {
@@ -108,6 +142,7 @@ bool OverlayRenderer::EnsureSurface(int w, int h) {
     surfW_ = nw;
     surfH_ = nh;
     oldBmp_ = SelectObject(memDC_, dib_);
+    textMask_.assign(static_cast<size_t>(nw) * nh, 0);
     outlineMask_.assign(static_cast<size_t>(nw) * nh, 0);
     return true;
 }
@@ -122,6 +157,99 @@ void OverlayRenderer::ReleaseSurface() {
     }
 }
 
+void OverlayRenderer::ReleaseTileSurface() {
+    if (tileDib_) {
+        SelectObject(tileDC_, tileOldBmp_);
+        DeleteObject(tileDib_);
+        tileDib_ = nullptr;
+        tileBits_ = nullptr;
+        tileW_ = tileH_ = 0;
+    }
+    if (tileDC_) {
+        DeleteDC(tileDC_);
+        tileDC_ = nullptr;
+    }
+}
+
+void OverlayRenderer::EnsureGlyphCache(const Config& cfg, int ol) {
+    if (glyphGen_ == fontGen_ && glyphOl_ == ol && glyphMode_ == cfg.outline) return;
+    for (Glyph& g : glyphs_) g = Glyph{};
+    glyphGen_ = fontGen_;
+    glyphOl_ = ol;
+    glyphMode_ = cfg.outline;
+    ReleaseTileSurface(); // 글꼴 크기가 바뀌었을 수 있다
+}
+
+const OverlayRenderer::Glyph& OverlayRenderer::GetGlyph(wchar_t c, const Config& cfg, int ol) {
+    Glyph& g = glyphs_[c & 0x7F];
+    if (g.ready) return g;
+    g.ready = true;
+
+    TEXTMETRICW tm{};
+    GetTextMetricsW(memDC_, &tm); // memDC_ 에 현재 글꼴이 선택된 상태에서 호출된다
+    const int margin = ol + std::max<int>(2, tm.tmHeight / 4); // 외곽선 + 글리프가 진행 폭 밖으로 튀어나오는 부분
+    const int needW = tm.tmMaxCharWidth + 2 * margin, needH = tm.tmHeight + 2 * margin;
+    if (!tileDib_ || needW > tileW_ || needH > tileH_) {
+        ReleaseTileSurface();
+        tileDC_ = CreateCompatibleDC(nullptr);
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = needW;
+        bi.bmiHeader.biHeight = -needH;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        tileDib_ = CreateDIBSection(tileDC_, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!tileDib_) return g;
+        tileBits_ = static_cast<uint32_t*>(bits);
+        tileW_ = needW;
+        tileH_ = needH;
+        tileOldBmp_ = SelectObject(tileDC_, tileDib_);
+    }
+    HGDIOBJ oldFont = SelectObject(tileDC_, font_);
+    SetTextCharacterExtra(tileDC_, 0); // 글자 간격은 배치 단계에서 더한다
+    PrepareTextDc(tileDC_);
+    INT adv = 0;
+    GetCharWidth32W(tileDC_, c, c, &adv);
+    g.advance = adv;
+
+    const size_t n = static_cast<size_t>(tileW_) * tileH_;
+    std::vector<uint8_t> o(n), t(n);
+    std::fill_n(tileBits_, n, 0u);
+    ForEachStamp(cfg.outline, ol, [&](int dx, int dy) { TextOutW(tileDC_, margin + dx, margin + dy, &c, 1); });
+    GdiFlush();
+    for (size_t i = 0; i < n; ++i) o[i] = Coverage(tileBits_[i]);
+    std::fill_n(tileBits_, n, 0u);
+    TextOutW(tileDC_, margin, margin, &c, 1);
+    GdiFlush();
+    for (size_t i = 0; i < n; ++i) t[i] = Coverage(tileBits_[i]);
+    SelectObject(tileDC_, oldFont);
+
+    // 잉크가 있는 영역만 잘라 저장 (공백은 0x0)
+    int bx0 = tileW_, by0 = tileH_, bx1 = -1, by1 = -1;
+    for (int y = 0; y < tileH_; ++y)
+        for (int x = 0; x < tileW_; ++x)
+            if (o[static_cast<size_t>(y) * tileW_ + x] | t[static_cast<size_t>(y) * tileW_ + x]) {
+                bx0 = std::min(bx0, x), by0 = std::min(by0, y);
+                bx1 = std::max(bx1, x), by1 = std::max(by1, y);
+            }
+    if (bx1 < 0) return g;
+    g.x0 = bx0 - margin;
+    g.y0 = by0 - margin;
+    g.w = bx1 - bx0 + 1;
+    g.h = by1 - by0 + 1;
+    g.text.resize(static_cast<size_t>(g.w) * g.h);
+    g.outline.resize(static_cast<size_t>(g.w) * g.h);
+    for (int y = 0; y < g.h; ++y)
+        for (int x = 0; x < g.w; ++x) {
+            const size_t src = static_cast<size_t>(by0 + y) * tileW_ + (bx0 + x);
+            g.text[static_cast<size_t>(y) * g.w + x] = t[src];
+            g.outline[static_cast<size_t>(y) * g.w + x] = o[src];
+        }
+    return g;
+}
+
 bool OverlayRenderer::Render(const Config& cfg, const std::wstring& line1, const std::wstring& line2, UINT dpi) {
     if (!memDC_ || line1.empty()) return false;
     const std::wstring* lines[2] = {&line1, &line2};
@@ -130,8 +258,9 @@ bool OverlayRenderer::Render(const Config& cfg, const std::wstring& line1, const
     EnsureFont(cfg, dpi);
     HGDIOBJ oldFont = SelectObject(memDC_, font_);
     const auto scaled = [dpi](int px) { return MulDiv(px, static_cast<int>(dpi), 96); };
+    const int extra = scaled(cfg.letterSpacingPx);
     // 글자 사이 간격 (측정·그리기 모두에 반영)
-    SetTextCharacterExtra(memDC_, scaled(cfg.letterSpacingPx));
+    SetTextCharacterExtra(memDC_, extra);
 
     TEXTMETRICW tm{};
     GetTextMetricsW(memDC_, &tm);
@@ -170,42 +299,66 @@ bool OverlayRenderer::Render(const Config& cfg, const std::wstring& line1, const
         ly[i] = inset + i * lineStep;
     }
 
-    auto clear = [&] {
-        for (int y = 0; y < H; ++y) std::fill_n(bits_ + static_cast<size_t>(y) * surfW_, W, 0u);
-    };
-    auto drawLines = [&](int dx, int dy) {
-        for (int i = 0; i < lineCount; ++i)
-            TextOutW(memDC_, lx[i] + dx, ly[i] + dy, lines[i]->c_str(), static_cast<int>(lines[i]->size()));
-    };
-    auto coverage = [](uint32_t px) -> uint32_t {
-        const uint32_t r = (px >> 16) & 0xFF, g = (px >> 8) & 0xFF, b = px & 0xFF;
-        return std::max(r, std::max(g, b));
-    };
-
-    SetBkMode(memDC_, TRANSPARENT);
-    SetTextColor(memDC_, RGB(255, 255, 255));
-    SetTextAlign(memDC_, TA_LEFT | TA_TOP | TA_NOUPDATECP);
-
-    // Pass 1: 외곽선/그림자 마스크
-    clear();
-    if (cfg.outline == OutlineMode::Outline) {
-        for (int dy = -ol; dy <= ol; ++dy)
-            for (int dx = -ol; dx <= ol; ++dx)
-                if ((dx || dy) && dx * dx + dy * dy <= ol * ol + ol) drawLines(dx, dy);
-    } else if (cfg.outline == OutlineMode::Shadow) {
-        drawLines(ol, ol);
-    }
-    GdiFlush();
+    // 글자·외곽선 마스크 만들기
     for (int y = 0; y < H; ++y) {
-        const uint32_t* row = bits_ + static_cast<size_t>(y) * surfW_;
-        uint8_t* mrow = outlineMask_.data() + static_cast<size_t>(y) * surfW_;
-        for (int x = 0; x < W; ++x) mrow[x] = static_cast<uint8_t>(coverage(row[x]));
+        std::fill_n(textMask_.data() + static_cast<size_t>(y) * surfW_, W, uint8_t{0});
+        std::fill_n(outlineMask_.data() + static_cast<size_t>(y) * surfW_, W, uint8_t{0});
     }
+    bool ascii = true;
+    for (int i = 0; i < lineCount; ++i)
+        for (wchar_t ch : *lines[i])
+            if (ch < 32 || ch >= 127) ascii = false;
 
-    // Pass 2: 글자 마스크
-    clear();
-    drawLines(0, 0);
-    GdiFlush();
+    if (glyphCacheEnabled_ && ascii) {
+        // 빠른 경로: 문자별로 캐시된 마스크를 제자리에 겹쳐 놓는다
+        EnsureGlyphCache(cfg, ol);
+        for (int i = 0; i < lineCount; ++i) {
+            int x = lx[i];
+            for (wchar_t ch : *lines[i]) {
+                const Glyph& g = GetGlyph(ch, cfg, ol);
+                const int gx = x + g.x0, gy = ly[i] + g.y0;
+                for (int r = 0; r < g.h; ++r) {
+                    const int dy = gy + r;
+                    if (dy < 0 || dy >= H) continue;
+                    uint8_t* tRow = textMask_.data() + static_cast<size_t>(dy) * surfW_;
+                    uint8_t* oRow = outlineMask_.data() + static_cast<size_t>(dy) * surfW_;
+                    const uint8_t* gt = g.text.data() + static_cast<size_t>(r) * g.w;
+                    const uint8_t* go = g.outline.data() + static_cast<size_t>(r) * g.w;
+                    for (int c = 0; c < g.w; ++c) {
+                        const int dx = gx + c;
+                        if (dx < 0 || dx >= W) continue;
+                        if (gt[c]) tRow[dx] = Screen(tRow[dx], gt[c]);
+                        if (go[c]) oRow[dx] = Screen(oRow[dx], go[c]);
+                    }
+                }
+                x += g.advance + extra;
+            }
+        }
+    } else {
+        // 기준 경로: 문자열 전체를 GDI 로 그린다 (ASCII 밖 문자, 테스트 비교용)
+        auto clearDib = [&] {
+            for (int y = 0; y < H; ++y) std::fill_n(bits_ + static_cast<size_t>(y) * surfW_, W, 0u);
+        };
+        auto drawLines = [&](int dx, int dy) {
+            for (int i = 0; i < lineCount; ++i)
+                TextOutW(memDC_, lx[i] + dx, ly[i] + dy, lines[i]->c_str(), static_cast<int>(lines[i]->size()));
+        };
+        auto copyCoverage = [&](std::vector<uint8_t>& mask) {
+            for (int y = 0; y < H; ++y)
+                for (int x = 0; x < W; ++x)
+                    mask[static_cast<size_t>(y) * surfW_ + x] = Coverage(bits_[static_cast<size_t>(y) * surfW_ + x]);
+        };
+        PrepareTextDc(memDC_);
+        clearDib();
+        ForEachStamp(cfg.outline, ol, drawLines);
+        GdiFlush();
+        copyCoverage(outlineMask_);
+        clearDib();
+        drawLines(0, 0);
+        GdiFlush();
+        copyCoverage(textMask_);
+    }
+    SelectObject(memDC_, oldFont);
 
     // 합성: 배경 상자 ← 외곽선/그림자 ← 글자, 프리멀티플라이드 BGRA (각 층 색은 설정값)
     const float textA = cfg.textOpacity / 100.0f;
@@ -213,12 +366,21 @@ bool OverlayRenderer::Render(const Config& cfg, const std::wstring& line1, const
     const float tR = GetRValue(cfg.textColor), tG = GetGValue(cfg.textColor), tB = GetBValue(cfg.textColor);
     const float oR = GetRValue(cfg.outlineColor), oG = GetGValue(cfg.outlineColor), oB = GetBValue(cfg.outlineColor);
     const float bR = GetRValue(cfg.bgColor) * bgA, bG = GetGValue(cfg.bgColor) * bgA, bB = GetBValue(cfg.bgColor) * bgA;
+    // 글자도 외곽선도 없는 픽셀(상자 대부분)은 배경색 하나로 채운다
+    const uint32_t bgPixel = (static_cast<uint32_t>(bgA * 255.0f + 0.5f) << 24) |
+                             (static_cast<uint32_t>(bR + 0.5f) << 16) | (static_cast<uint32_t>(bG + 0.5f) << 8) |
+                             static_cast<uint32_t>(bB + 0.5f);
     for (int y = 0; y < H; ++y) {
         uint32_t* row = bits_ + static_cast<size_t>(y) * surfW_;
-        const uint8_t* mrow = outlineMask_.data() + static_cast<size_t>(y) * surfW_;
+        const uint8_t* trow = textMask_.data() + static_cast<size_t>(y) * surfW_;
+        const uint8_t* orow = outlineMask_.data() + static_cast<size_t>(y) * surfW_;
         for (int x = 0; x < W; ++x) {
-            const float ta = coverage(row[x]) / 255.0f * textA;
-            const float oa = mrow[x] / 255.0f * textA;
+            if ((trow[x] | orow[x]) == 0) {
+                row[x] = bgPixel;
+                continue;
+            }
+            const float ta = trow[x] / 255.0f * textA;
+            const float oa = orow[x] / 255.0f * textA;
             float r = bR, g = bG, b = bB, a = bgA; // 배경
             r = oR * oa + r * (1 - oa);            // 외곽선
             g = oG * oa + g * (1 - oa);
@@ -232,7 +394,6 @@ bool OverlayRenderer::Render(const Config& cfg, const std::wstring& line1, const
                      (static_cast<uint32_t>(g + 0.5f) << 8) | static_cast<uint32_t>(b + 0.5f);
         }
     }
-    SelectObject(memDC_, oldFont);
     return true;
 }
 

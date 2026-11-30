@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(LiteFpsCounter VERSION 0.2.0 LANGUAGES CXX RC)
+project(LiteFpsCounter VERSION 0.2.1 LANGUAGES CXX RC)
 
 if(NOT MSVC)
   message(FATAL_ERROR "LiteFpsCounter는 MSVC(Windows SDK) 전용입니다.")

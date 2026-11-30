@@ -5,6 +5,12 @@ Windows 10/11용 **초경량 · 무침투 FPS 카운터**.
 
 *A tiny, non-intrusive FPS overlay for Windows 10/11. No DLL injection, no Present hooks — it reads frame timing from ETW only.*
 
+> **만든 이유** — FRAPS 처럼 가볍고 간단한 FPS 표시 툴이 필요했는데, FRAPS 는 호환성 문제로 쓸 수 없었고
+> RivaTuner + MSI Afterburner 조합은 쓰고 싶지 않아서 AI 로 만든 **AI 슬롭**이다.
+>
+> *Why: I wanted something as light and simple as FRAPS, but FRAPS has compatibility issues and I didn't want
+> RivaTuner + MSI Afterburner — so this is AI slop.*
+
 ## 특징
 
 - **무침투** — DLL 인젝션, `Present`/`SwapBuffers` 후킹, 게임 프로세스 메모리 접근, 저수준 키보드 후크를 쓰지 않는다. 오버레이는 별도 프로세스의 작은 클릭스루 창이다.

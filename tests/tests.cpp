@@ -1,0 +1,373 @@
+// LiteFpsCounter 단위 테스트 + ETW 매니페스트 프로브 (관리자 권한 불필요)
+#include "config.h"
+#include "dwm_stream_filter.h"
+#include "etw_collector.h"
+#include "hotkey.h"
+#include "metrics.h"
+#include "source_selector.h"
+#include "spsc_ring.h"
+
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <utility>
+#include <memory>
+#include <thread>
+#include <vector>
+
+using namespace lfc;
+
+static int g_failed = 0;
+static int g_passed = 0;
+
+#define CHECK(cond)                                                                 \
+    do {                                                                            \
+        if (cond) {                                                                 \
+            ++g_passed;                                                             \
+        } else {                                                                    \
+            ++g_failed;                                                             \
+            std::printf("  FAIL %s:%d  %s\n", __FILE__, __LINE__, #cond);           \
+        }                                                                           \
+    } while (0)
+
+constexpr uint64_t kFreq = 10'000'000; // 10 MHz QPC
+
+static uint64_t Ms(double ms) { return static_cast<uint64_t>(ms * kFreq / 1000.0); }
+
+static void TestRing() {
+    std::printf("[ring]\n");
+    auto ring = std::make_unique<SpscRing<int, 8>>();
+    int out[16];
+    CHECK(ring->PopMany(out, 16) == 0);
+    for (int i = 0; i < 8; ++i) CHECK(ring->Push(i));
+    CHECK(!ring->Push(99)); // 가득 참
+    CHECK(ring->PopMany(out, 3) == 3);
+    CHECK(out[0] == 0 && out[2] == 2);
+    for (int i = 8; i < 11; ++i) CHECK(ring->Push(i)); // wrap-around
+    size_t n = ring->PopMany(out, 16);
+    CHECK(n == 8);
+    CHECK(out[0] == 3 && out[7] == 10);
+
+    // 2-스레드 스트레스: 순서·누락 검증
+    auto big = std::make_unique<SpscRing<uint64_t, 1024>>();
+    constexpr uint64_t kCount = 2'000'000;
+    std::thread producer([&] {
+        for (uint64_t i = 1; i <= kCount;) {
+            if (big->Push(i)) ++i;
+        }
+    });
+    uint64_t expect = 1, buf[256];
+    bool ordered = true;
+    while (expect <= kCount) {
+        size_t got = big->PopMany(buf, 256);
+        for (size_t i = 0; i < got; ++i) {
+            if (buf[i] != expect) ordered = false;
+            ++expect;
+        }
+    }
+    producer.join();
+    CHECK(ordered);
+}
+
+static void TestMetricsConstant() {
+    std::printf("[metrics: constant 144 fps]\n");
+    auto m = std::make_unique<MetricsEngine>(kFreq);
+    const double ft = 1000.0 / 144.0;
+    for (int i = 0; i <= 144 * 3; ++i) m->AddFrame(Ms(1000 + i * ft));
+    MetricsSnapshot s = m->Compute();
+    CHECK(s.hasData);
+    CHECK(s.fps == 144);
+    CHECK(std::fabs(s.avgMs - 6.94) < 0.05);
+    CHECK(s.low1Valid && s.low1 == 144);
+    CHECK(s.low01Valid && s.low01 == 144);
+    std::printf("  fps=%d avg=%.2fms 1%%=%d 0.1%%=%d n=%u\n", s.fps, s.avgMs, s.low1, s.low01, s.windowFrames);
+}
+
+static void TestMetricsStutter() {
+    std::printf("[metrics: 100 fps + 50ms stutter every 100 frames]\n");
+    auto m = std::make_unique<MetricsEngine>(kFreq);
+    double t = 1000.0;
+    m->AddFrame(Ms(t));
+    for (int i = 1; i <= 500; ++i) {
+        t += (i % 100 == 0) ? 50.0 : 10.0;
+        m->AddFrame(Ms(t));
+    }
+    MetricsSnapshot s = m->Compute();
+    // 총 5200ms, 1% = 52ms → 50ms 프레임 2개 평균 50ms → 20 FPS. 0.1% = 5.2ms → 50ms 1개 → 20 FPS
+    CHECK(s.low1Valid && s.low1 == 20);
+    CHECK(s.low01Valid && s.low01 == 20);
+    CHECK(s.fps >= 90 && s.fps <= 100);
+    std::printf("  fps=%d avg=%.2fms 1%%=%d 0.1%%=%d samples=%u\n", s.fps, s.avgMs, s.low1, s.low01, s.lowSamples);
+}
+
+static void TestMetricsGuardsAndGaps() {
+    std::printf("[metrics: guards / gaps / ordering]\n");
+    auto m = std::make_unique<MetricsEngine>(kFreq);
+    for (int i = 0; i <= 10; ++i) m->AddFrame(Ms(i * 16.0));
+    MetricsSnapshot s = m->Compute();
+    CHECK(s.hasData && !s.low1Valid && !s.low01Valid); // 10 프레임타임 < 20
+
+    for (int i = 11; i <= 60; ++i) m->AddFrame(Ms(i * 16.0));
+    s = m->Compute();
+    CHECK(s.low1Valid && !s.low01Valid); // 60 프레임타임: 1%만 유효
+
+    CHECK(!m->AddFrame(Ms(5.0)));        // 과거 타임스탬프 거부
+    CHECK(!m->AddFrame(Ms(60 * 16.0)));  // 동일 타임스탬프 거부
+
+    // 2초 유휴 후 재개: 간격은 프레임타임에 포함되지 않는다
+    const double resume = 60 * 16.0 + 2000.0;
+    for (int i = 0; i <= 30; ++i) m->AddFrame(Ms(resume + i * 16.0));
+    s = m->Compute();
+    CHECK(s.low1Valid && s.low1 >= 60); // 2000ms 프레임이 들어갔다면 1% Low 가 1 근처가 된다
+    std::printf("  after gap: fps=%d 1%%=%d samples=%u\n", s.fps, s.low1, s.lowSamples);
+
+    m->Reset();
+    CHECK(!m->Compute().hasData);
+    CHECK(!m->HasLastFrame());
+
+    // 2,048 프레임 상한
+    for (int i = 0; i <= 5000; ++i) m->AddFrame(Ms(i * 1.0));
+    CHECK(m->SampleCount() == MetricsEngine::kCapacity);
+}
+
+static FrameEvent Ev(uint64_t qpc, uint32_t pid, FrameKind k) { return FrameEvent{qpc, pid, k, {}}; }
+
+static void TestSelector() {
+    std::printf("[source selector]\n");
+    const uint64_t now = Ms(10'000);
+    {
+        SourceSelector s;
+        s.Reset(100);
+        std::vector<FrameEvent> b = {Ev(1, 4, FrameKind::Dwm), Ev(2, 4, FrameKind::Dwm), Ev(3, 100, FrameKind::Dxgi),
+                                     Ev(4, 100, FrameKind::DxgkFlip), Ev(5, 100, FrameKind::Dxgi),
+                                     Ev(6, 100, FrameKind::DxgkFlip)};
+        CHECK(s.Evaluate(b.data(), b.size(), now, kFreq, false, 0));
+        CHECK(s.Kind() == FrameKind::Dxgi && s.Pid() == 100);
+        CHECK(s.EverLockedApp());
+        CHECK(!s.Evaluate(b.data(), b.size(), now, kFreq, true, now)); // 변화 없음
+    }
+    {
+        SourceSelector s; // DWM 폴백 → DXGI 승격
+        s.Reset(100);
+        std::vector<FrameEvent> dwm = {Ev(1, 4, FrameKind::Dwm), Ev(2, 4, FrameKind::Dwm)};
+        CHECK(s.Evaluate(dwm.data(), dwm.size(), now, kFreq, false, 0));
+        CHECK(s.Kind() == FrameKind::Dwm && !s.EverLockedApp());
+        std::vector<FrameEvent> app = {Ev(3, 100, FrameKind::Dxgi), Ev(4, 100, FrameKind::Dxgi), Ev(5, 4, FrameKind::Dwm),
+                                       Ev(6, 4, FrameKind::Dwm)};
+        CHECK(s.Evaluate(app.data(), app.size(), now, kFreq, true, now));
+        CHECK(s.Kind() == FrameKind::Dxgi);
+        // 앱 소스를 잡은 뒤에는 DWM 으로 돌아가지 않는다
+        CHECK(!s.Evaluate(dwm.data(), dwm.size(), now + Ms(10'000), kFreq, true, now));
+        CHECK(s.Kind() == FrameKind::Dxgi);
+    }
+    {
+        SourceSelector s; // Vulkan/OpenGL: DxgKrnl 내 Present 우선
+        s.Reset(100);
+        std::vector<FrameEvent> b = {Ev(1, 100, FrameKind::DxgkFlip), Ev(2, 100, FrameKind::DxgkFlip),
+                                     Ev(3, 100, FrameKind::DxgkFlip), Ev(4, 100, FrameKind::DxgkPresent),
+                                     Ev(5, 100, FrameKind::DxgkPresent)};
+        CHECK(s.Evaluate(b.data(), b.size(), now, kFreq, false, 0));
+        CHECK(s.Kind() == FrameKind::DxgkPresent);
+    }
+    {
+        SourceSelector s; // 브라우저: 포그라운드 PID 는 이벤트 없음, GPU 자식 프로세스가 DXGI
+        s.Reset(100);
+        std::vector<FrameEvent> b = {Ev(1, 200, FrameKind::Dxgi), Ev(2, 200, FrameKind::Dxgi), Ev(3, 300, FrameKind::Dxgi),
+                                     Ev(4, 300, FrameKind::Dxgi), Ev(5, 300, FrameKind::Dxgi)};
+        CHECK(s.Evaluate(b.data(), b.size(), now, kFreq, false, 0));
+        CHECK(s.Pid() == 300); // 이벤트 수가 많은 쪽
+    }
+    {
+        SourceSelector s; // 단발성 이벤트로는 잠그지 않는다
+        s.Reset(100);
+        std::vector<FrameEvent> b = {Ev(1, 100, FrameKind::Dxgi)};
+        CHECK(!s.Evaluate(b.data(), b.size(), now, kFreq, false, 0));
+        CHECK(!s.Locked());
+    }
+    {
+        SourceSelector s; // 잠긴 소스가 3초 이상 멈추면 같은 Tier 의 활성 소스로 교체
+        s.Reset(100);
+        std::vector<FrameEvent> a = {Ev(1, 200, FrameKind::Dxgi), Ev(2, 200, FrameKind::Dxgi)};
+        CHECK(s.Evaluate(a.data(), a.size(), now, kFreq, false, 0));
+        std::vector<FrameEvent> b = {Ev(3, 300, FrameKind::Dxgi), Ev(4, 300, FrameKind::Dxgi)};
+        CHECK(!s.Evaluate(b.data(), b.size(), now + Ms(1000), kFreq, true, now + Ms(900)));
+        CHECK(s.Evaluate(b.data(), b.size(), now + Ms(5000), kFreq, true, now + Ms(900)));
+        CHECK(s.Pid() == 300);
+    }
+}
+
+static void TestDwmStreams() {
+    std::printf("[dwm stream filter]\n");
+    // 540Hz 모니터(카운터 46,000,000~) + 60Hz 모니터(카운터 5,000,000~)가 동시에 합성하는 1초
+    struct Ev {
+        uint64_t qpc;
+        uint64_t refresh;
+        int out;
+    };
+    std::vector<Ev> evs;
+    for (int i = 0; i < 540; ++i) evs.push_back({Ms(1000 + i * 1000.0 / 540), 46'000'000ull + i + 1, 0});
+    for (int i = 0; i < 60; ++i) evs.push_back({Ms(1000 + i * 1000.0 / 60 + 0.3), 5'000'000ull + i + 1, 1});
+    std::sort(evs.begin(), evs.end(), [](const Ev& a, const Ev& b) { return a.qpc < b.qpc; });
+
+    auto run = [&](uint32_t desiredHz, int* acc540, int* acc60, int* other) {
+        DwmStreamFilter f;
+        f.SetFrequency(kFreq);
+        f.Reset();
+        *acc540 = *acc60 = *other = 0;
+        for (const Ev& e : evs) {
+            auto r = f.Process(e.qpc, e.refresh, desiredHz);
+            if (r == DwmStreamFilter::Result::Accept) (e.out == 0 ? *acc540 : *acc60) += 1;
+            if (r == DwmStreamFilter::Result::OtherOutput) ++*other;
+        }
+        return f.StreamCount();
+    };
+    int a540, a60, other;
+    CHECK(run(540, &a540, &a60, &other) == 2);
+    std::printf("  desired 540Hz: accepted 540Hz=%d 60Hz=%d other=%d\n", a540, a60, other);
+    CHECK(a60 <= 1);           // 60Hz 출력 이벤트는 (단일 스트림 구간을 제외하면) 제외
+    CHECK(a540 >= 540 * 0.7);  // 학습 구간(0.25s) 이후는 모두 통과
+    CHECK(run(60, &a540, &a60, &other) == 2);
+    std::printf("  desired  60Hz: accepted 540Hz=%d 60Hz=%d other=%d\n", a540, a60, other);
+    CHECK(a540 <= 2);
+    CHECK(a60 >= 60 * 0.7);
+
+    // 단일 모니터: 모두 통과, 같은 VBlank 재스케줄은 중복 처리
+    DwmStreamFilter f;
+    f.SetFrequency(kFreq);
+    f.Reset();
+    int accepted = 0, dup = 0;
+    for (int i = 0; i < 100; ++i) {
+        const uint64_t q = Ms(i * 7.0);
+        if (f.Process(q, 1000 + i, 144) == DwmStreamFilter::Result::Accept) ++accepted;
+        if (i % 10 == 0 && f.Process(q + Ms(0.5), 1000 + i, 144) == DwmStreamFilter::Result::Duplicate) ++dup;
+    }
+    CHECK(accepted == 100);
+    CHECK(dup == 10);
+    // 카운터 정보가 없으면 그대로 통과
+    CHECK(f.Process(Ms(5000), 0, 144) == DwmStreamFilter::Result::Accept);
+}
+
+static void TestHotkeys() {
+    std::printf("[hotkeys]\n");
+    Hotkey hk;
+    CHECK(HotkeyFromString(L"Ctrl+Shift+F12", &hk));
+    CHECK(hk.mods == (MOD_CONTROL | MOD_SHIFT) && hk.vk == VK_F12);
+    CHECK(HotkeyToString(hk) == L"Ctrl+Shift+F12");
+    CHECK(HotkeyFromString(L"ctrl + shift + r", &hk));
+    CHECK(hk.vk == 'R' && hk.mods == (MOD_CONTROL | MOD_SHIFT));
+    CHECK(HotkeyFromString(L"Alt+PageUp", &hk) && hk.vk == VK_PRIOR && hk.mods == MOD_ALT);
+    CHECK(HotkeyFromString(L"None", &hk) && !hk.Enabled());
+    CHECK(HotkeyFromString(L"", &hk) && !hk.Enabled());
+    CHECK(!HotkeyFromString(L"Hyper+F1", &hk));
+    CHECK(!HotkeyFromString(L"Ctrl+F99", &hk));
+    Hotkey a{MOD_CONTROL | MOD_ALT, VK_F5};
+    Hotkey b = HotkeyFromControlValue(HotkeyToControlValue(a));
+    CHECK(a == b);
+}
+
+static void TestConfig() {
+    std::printf("[config]\n");
+    wchar_t tmp[MAX_PATH], path[MAX_PATH];
+    GetTempPathW(MAX_PATH, tmp);
+    GetTempFileNameW(tmp, L"lfc", 0, path);
+    DeleteFileW(path);
+
+    Config c;
+    c.corner = Corner::BottomRight;
+    c.compact = false;
+    c.detailLines = 1;
+    c.fontName = L"맑은 고딕";
+    c.fontSizePt = 30;
+    c.textColor = RGB(0x12, 0x34, 0x56);
+    c.bgOpacity = 40;
+    c.refreshMs = 1000;
+    c.idleMode = IdleMode::Hide;
+    c.hkReset = Hotkey{MOD_ALT, VK_F9};
+    c.autoStart = true;
+    c.fontWeight = 900;
+    c.outlineSize = 3;
+    c.outlineColor = RGB(0x10, 0x20, 0x30);
+    c.bgColor = RGB(0x40, 0x50, 0x60);
+    c.paddingPx = 0;
+    c.lineSpacingPx = -3;
+    c.letterSpacingPx = 2;
+    c.itemSpacing = 4;
+    CHECK(ConfigNeedsRewrite(path)); // 파일 없음
+    CHECK(SaveConfig(path, c));
+    CHECK(!ConfigNeedsRewrite(path)); // 설명 주석이 달린 형식
+    CHECK(ConfigWriteTime(path) != 0);
+    Config r = LoadConfig(path);
+    CHECK(r.corner == Corner::BottomRight);
+    CHECK(!r.compact && r.detailLines == 1);
+    CHECK(r.fontName == L"맑은 고딕");
+    CHECK(r.fontSizePt == 30);
+    CHECK(r.textColor == RGB(0x12, 0x34, 0x56));
+    CHECK(r.bgOpacity == 40 && r.refreshMs == 1000);
+    CHECK(r.idleMode == IdleMode::Hide);
+    CHECK(r.autoStart);
+    CHECK(r.hkReset == (Hotkey{MOD_ALT, VK_F9}));
+    CHECK(r.hkToggle == (Hotkey{MOD_CONTROL | MOD_SHIFT, VK_F12}));
+    CHECK(r.fontWeight == 900 && r.outlineSize == 3);
+    CHECK(r.outlineColor == RGB(0x10, 0x20, 0x30) && r.bgColor == RGB(0x40, 0x50, 0x60));
+    CHECK(r.paddingPx == 0 && r.lineSpacingPx == -3 && r.letterSpacingPx == 2 && r.itemSpacing == 4);
+    CHECK(r == c); // 모든 항목 왕복 일치
+    DeleteFileW(path);
+
+    // 예전 형식(FontBold, 주석 없음) 호환
+    WritePrivateProfileStringW(L"Appearance", L"FontBold", L"0", path);
+    WritePrivateProfileStringW(L"Appearance", L"FontSizePt", L"22", path);
+    CHECK(ConfigNeedsRewrite(path));
+    Config legacy = LoadConfig(path);
+    CHECK(legacy.fontWeight == 400 && legacy.fontSizePt == 22);
+    DeleteFileW(path);
+
+    Config bad;
+    bad.fontSizePt = 200;
+    bad.refreshMs = 333;
+    bad.textOpacity = 5;
+    bad.fontWeight = 5000;
+    bad.outlineSize = 99;
+    bad.itemSpacing = -2;
+    bad.Clamp();
+    CHECK(bad.fontSizePt == 120 && bad.refreshMs == 500 && bad.textOpacity == 20);
+    CHECK(bad.fontWeight == 900 && bad.outlineSize == 6 && bad.itemSpacing == 0);
+}
+
+static void TestProviderResolution() {
+    std::printf("[etw provider resolution (TDH)]\n");
+    ResolvedProviders rp = ResolveProviders();
+    std::wstring d = DescribeProviders(rp);
+    std::fwprintf(stdout, L"%ls", d.c_str());
+    CHECK(rp.ids.dxgiPresentStart == 42 && rp.ids.dxgiPresentStop == 43);
+    CHECK(rp.ids.d3d9PresentStart == 1 && rp.ids.d3d9PresentStop == 2);
+    CHECK(rp.ids.dxgkPresent == 184 && rp.ids.dxgkFlip == 168);
+    CHECK(rp.ids.dwmSchedulePresent == 15);
+    CHECK((rp.dxgk.anyKeyword & 0x4000000000000000ull) == 0); // Performance 키워드 제외
+    CHECK(rp.dxgk.anyKeyword & 0x8000000ull);                  // Present 키워드 포함
+    if (!rp.dxgi.resolvedFromManifest || !rp.dxgk.resolvedFromManifest)
+        std::printf("  note: 일부 Provider 는 내장 기본값을 사용했습니다\n");
+
+    // 실행 시 쓰는 내장 값이 이 PC 의 실제 매니페스트와 일치해야 한다
+    const ResolvedProviders b = BuiltinProviders();
+    CHECK(std::memcmp(&b.ids, &rp.ids, sizeof(EventIdMap)) == 0);
+    for (auto [x, y] : {std::pair{&b.dxgi, &rp.dxgi}, {&b.d3d9, &rp.d3d9}, {&b.dxgk, &rp.dxgk}, {&b.dwm, &rp.dwm}}) {
+        CHECK(x->anyKeyword == y->anyKeyword);
+        CHECK(x->level == y->level);
+        CHECK(x->eventIds == y->eventIds);
+    }
+}
+
+int main() {
+    TestRing();
+    TestMetricsConstant();
+    TestMetricsStutter();
+    TestMetricsGuardsAndGaps();
+    TestSelector();
+    TestDwmStreams();
+    TestHotkeys();
+    TestConfig();
+    TestProviderResolution();
+    std::printf("\n%d passed, %d failed\n", g_passed, g_failed);
+    return g_failed == 0 ? 0 : 1;
+}

@@ -1,0 +1,136 @@
+#pragma code_page(65001)
+#include <windows.h>
+#include <commctrl.h>
+#include "editor_resource.h"
+
+LANGUAGE LANG_KOREAN, SUBLANG_DEFAULT
+
+CREATEPROCESS_MANIFEST_RESOURCE_ID RT_MANIFEST "editor.manifest"
+
+IDI_EDITOR ICON "../res/app.ico"
+
+IDD_EDITOR DIALOGEX 0, 0, 470, 378
+STYLE DS_SETFONT | DS_CENTER | DS_FIXEDSYS | WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX
+CAPTION "LiteFpsCounter 설정 편집기"
+FONT 9, "Segoe UI", 400, 0, 0x1
+BEGIN
+    // ---- 미리보기 ----
+    CONTROL         "", IDC_PREVIEW, "Static", SS_OWNERDRAW, 7, 7, 456, 112
+    LTEXT           "미리보기 배경", -1, 7, 125, 50, 8
+    COMBOBOX        IDC_PREVIEW_BG, 58, 123, 110, 60, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "", IDC_SIZEINFO, 175, 125, 288, 8
+
+    // ---- 글자 ----
+    GROUPBOX        "글자", -1, 7, 140, 150, 120
+    LTEXT           "글꼴", -1, 14, 155, 36, 8
+    COMBOBOX        IDC_FONT, 52, 153, 98, 200, CBS_DROPDOWNLIST | CBS_SORT | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "크기", -1, 14, 173, 34, 8
+    CONTROL         "", IDC_FONT_SIZE, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 48, 170, 72, 14
+    LTEXT           "", IDC_FONT_SIZE_VAL, 121, 173, 34, 8
+    LTEXT           "두께", -1, 14, 191, 34, 8
+    CONTROL         "", IDC_WEIGHT, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 48, 188, 72, 14
+    LTEXT           "", IDC_WEIGHT_VAL, 121, 191, 34, 8
+    LTEXT           "색", -1, 14, 209, 34, 8
+    CONTROL         "", IDC_TEXT_COLOR, "Button", BS_OWNERDRAW | WS_TABSTOP, 52, 206, 66, 14
+    LTEXT           "불투명도", -1, 14, 227, 34, 8
+    CONTROL         "", IDC_TEXT_ALPHA, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 48, 224, 72, 14
+    LTEXT           "", IDC_TEXT_ALPHA_VAL, 121, 227, 34, 8
+    LTEXT           "글자 간격", -1, 14, 245, 34, 8
+    CONTROL         "", IDC_LETTER, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 48, 242, 72, 14
+    LTEXT           "", IDC_LETTER_VAL, 121, 245, 34, 8
+
+    // ---- 외곽선 · 배경 ----
+    GROUPBOX        "외곽선 · 배경", -1, 163, 140, 150, 120
+    LTEXT           "외곽선", -1, 170, 155, 34, 8
+    COMBOBOX        IDC_OUTLINE, 208, 153, 98, 60, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "두께", -1, 170, 173, 34, 8
+    CONTROL         "", IDC_OUTLINE_SIZE, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 204, 170, 72, 14
+    LTEXT           "", IDC_OUTLINE_SIZE_VAL, 277, 173, 34, 8
+    LTEXT           "외곽선 색", -1, 170, 191, 36, 8
+    CONTROL         "", IDC_OUTLINE_COLOR, "Button", BS_OWNERDRAW | WS_TABSTOP, 208, 188, 66, 14
+    LTEXT           "배경", -1, 170, 209, 34, 8
+    CONTROL         "", IDC_BG_ALPHA, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 204, 206, 72, 14
+    LTEXT           "", IDC_BG_ALPHA_VAL, 277, 209, 34, 8
+    LTEXT           "배경 색", -1, 170, 227, 34, 8
+    CONTROL         "", IDC_BG_COLOR, "Button", BS_OWNERDRAW | WS_TABSTOP, 208, 224, 66, 14
+    LTEXT           "안쪽 여백", -1, 170, 245, 34, 8
+    CONTROL         "", IDC_PADDING, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 204, 242, 72, 14
+    LTEXT           "", IDC_PADDING_VAL, 277, 245, 34, 8
+
+    // ---- 배치 · 레이아웃 ----
+    GROUPBOX        "배치 · 레이아웃", -1, 319, 140, 144, 120
+    LTEXT           "위치", -1, 326, 155, 34, 8
+    COMBOBOX        IDC_CORNER, 362, 153, 94, 80, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "기준", -1, 326, 173, 34, 8
+    COMBOBOX        IDC_ANCHOR, 362, 171, 94, 60, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "가장자리", -1, 326, 191, 34, 8
+    CONTROL         "", IDC_MARGIN, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 358, 188, 66, 14
+    LTEXT           "", IDC_MARGIN_VAL, 425, 191, 34, 8
+    LTEXT           "레이아웃", -1, 326, 209, 34, 8
+    COMBOBOX        IDC_LAYOUT, 362, 207, 94, 60, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "줄 간격", -1, 326, 227, 34, 8
+    CONTROL         "", IDC_LINE, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 358, 224, 66, 14
+    LTEXT           "", IDC_LINE_VAL, 425, 227, 34, 8
+    LTEXT           "항목 간격", -1, 326, 245, 34, 8
+    CONTROL         "", IDC_ITEMGAP, "msctls_trackbar32", TBS_HORZ | TBS_NOTICKS | WS_TABSTOP, 358, 242, 66, 14
+    LTEXT           "", IDC_ITEMGAP_VAL, 425, 245, 34, 8
+
+    // ---- 표시 항목 · 동작 ----
+    GROUPBOX        "표시 항목 · 동작", -1, 7, 264, 306, 66
+    AUTOCHECKBOX    "FPS", IDC_SHOW_FPS, 14, 277, 40, 10
+    AUTOCHECKBOX    "프레임타임", IDC_SHOW_MS, 58, 277, 60, 10
+    AUTOCHECKBOX    "1% Low", IDC_SHOW_LOW1, 122, 277, 50, 10
+    AUTOCHECKBOX    "0.1% Low", IDC_SHOW_LOW01, 176, 277, 60, 10
+    LTEXT           "갱신 주기", -1, 14, 296, 40, 8
+    COMBOBOX        IDC_REFRESH, 58, 294, 70, 60, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "유휴 상태", -1, 140, 296, 40, 8
+    COMBOBOX        IDC_IDLE, 184, 294, 90, 60, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "켜기/끄기 · 자동 실행은 트레이 아이콘에서 합니다.", -1, 14, 314, 290, 8
+
+    // ---- 단축키 ----
+    GROUPBOX        "단축키 (Backspace = 끄기)", -1, 319, 264, 144, 66
+    LTEXT           "표시/숨김", -1, 326, 278, 46, 8
+    CONTROL         "", IDC_HK_TOGGLE, "msctls_hotkey32", WS_BORDER | WS_TABSTOP, 374, 276, 82, 12
+    LTEXT           "위치 순환", -1, 326, 291, 46, 8
+    CONTROL         "", IDC_HK_CORNER, "msctls_hotkey32", WS_BORDER | WS_TABSTOP, 374, 289, 82, 12
+    LTEXT           "모드 전환", -1, 326, 304, 46, 8
+    CONTROL         "", IDC_HK_MODE, "msctls_hotkey32", WS_BORDER | WS_TABSTOP, 374, 302, 82, 12
+    LTEXT           "통계 리셋", -1, 326, 317, 46, 8
+    CONTROL         "", IDC_HK_RESET, "msctls_hotkey32", WS_BORDER | WS_TABSTOP, 374, 315, 82, 12
+
+    // ---- 하단 ----
+    AUTOCHECKBOX    "실행 중인 오버레이에 즉시 반영", IDC_LIVE, 7, 340, 160, 10
+    PUSHBUTTON      "기본값", IDC_DEFAULTS, 243, 337, 52, 14
+    PUSHBUTTON      "되돌리기", IDC_REVERT, 299, 337, 52, 14
+    DEFPUSHBUTTON   "저장", IDC_SAVE, 355, 337, 52, 14
+    PUSHBUTTON      "닫기", IDCANCEL, 411, 337, 52, 14
+    LTEXT           "", IDC_STATUS, 7, 356, 456, 8
+    LTEXT           "", IDC_PATH, 7, 367, 456, 8, SS_PATHELLIPSIS
+END
+
+VS_VERSION_INFO VERSIONINFO
+ FILEVERSION 0,2,0,0
+ PRODUCTVERSION 0,2,0,0
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS VOS_NT_WINDOWS32
+ FILETYPE VFT_APP
+ FILESUBTYPE 0x0L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "041204b0"
+        BEGIN
+            VALUE "FileDescription", "LiteFpsCounter 설정 편집기"
+            VALUE "FileVersion", "0.2.0.0"
+            VALUE "InternalName", "LiteFpsConfig"
+            VALUE "OriginalFilename", "LiteFpsConfig.exe"
+            VALUE "ProductName", "LiteFpsCounter"
+            VALUE "ProductVersion", "0.2.0.0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x412, 1200
+    END
+END

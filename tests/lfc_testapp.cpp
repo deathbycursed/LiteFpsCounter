@@ -4,6 +4,8 @@
 // fg-pcl:N: DLSS 프레임 생성 흉내. N 번 Present 중 1번만 "실제 프레임"으로 보고 NVIDIA Reflex PCL
 //           PRESENT_START 마커를 남긴다 (+ 이름만 같은 빈 nvngx_dlssg.dll 을 불러옴).
 // fg-ipm:N: Intel XeFG 흉내. Present 마다 Intel-PresentMon PresentFrameType (실제 1 / 생성 50) 을 남긴다.
+// ptest: (d3d11) 매 프레임 실제 Present 앞에 DXGI_PRESENT_TEST 점검 호출을 한 번 더 한다 (화면에 안 나감).
+//        창이 가려졌을 때 점검 Present 를 반복하는 게임처럼, 프레임이 아닌 Present 를 세지 않는지 확인한다.
 #include <windows.h>
 #include <timeapi.h>
 #include <d3d11.h>
@@ -62,6 +64,7 @@ struct D3D11Renderer : Renderer {
     ID3D11DeviceContext* ctx = nullptr;
     IDXGISwapChain1* sc = nullptr;
     ID3D11RenderTargetView* rtv = nullptr;
+    bool presentTest = false;
     ~D3D11Renderer() override {
         if (rtv) rtv->Release();
         if (sc) sc->Release();
@@ -101,6 +104,7 @@ struct D3D11Renderer : Renderer {
         const float c[4] = {0.5f + 0.5f * std::sin(t), 0.2f, 0.5f + 0.5f * std::cos(t), 1.0f};
         ctx->OMSetRenderTargets(1, &rtv, nullptr);
         ctx->ClearRenderTargetView(rtv, c);
+        if (presentTest) sc->Present(0, DXGI_PRESENT_TEST);
         sc->Present(0, 0);
     }
 };
@@ -181,17 +185,18 @@ static void Analyze(const std::vector<uint64_t>& ts, double freq, double* fps1s,
 
 int wmain(int argc, wchar_t** argv) {
     if (argc < 5) {
-        std::printf("usage: lfc_testapp <d3d11|gl> <fps> <seconds> <out> [stutter] [fg-pcl:N|fg-ipm:N]\n");
+        std::printf("usage: lfc_testapp <d3d11|gl> <fps> <seconds> <out> [stutter] [ptest] [fg-pcl:N|fg-ipm:N]\n");
         return 2;
     }
     const std::wstring mode = argv[1];
     const double fps = _wtof(argv[2]);
     const double seconds = _wtof(argv[3]);
     const std::wstring outPath = argv[4];
-    bool stutter = false;
+    bool stutter = false, presentTest = false;
     int fgPcl = 0, fgIpm = 0; // 배율 (0 = 끔)
     for (int i = 5; i < argc; ++i) {
         if (wcscmp(argv[i], L"stutter") == 0) stutter = true;
+        else if (wcscmp(argv[i], L"ptest") == 0) presentTest = true;
         else if (wcsncmp(argv[i], L"fg-pcl:", 7) == 0) fgPcl = _wtoi(argv[i] + 7);
         else if (wcsncmp(argv[i], L"fg-ipm:", 7) == 0) fgIpm = _wtoi(argv[i] + 7);
     }
@@ -218,12 +223,35 @@ int wmain(int argc, wchar_t** argv) {
                fgPcl > 1 ? L" (fg-pcl)" : fgIpm > 1 ? L" (fg-ipm)" : L"");
     RECT r{0, 0, 640, 360};
     AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
-    HWND hwnd = CreateWindowW(L"LfcTestApp", title, WS_OVERLAPPEDWINDOW | WS_VISIBLE, 200, 200, r.right - r.left,
-                              r.bottom - r.top, nullptr, nullptr, wc.hInstance, nullptr);
+    // 주사율이 가장 높은 모니터에 창을 띄운다 (창 모드 플립 Present 는 그 모니터 주사율로 묶이므로
+    // 60Hz 모니터에 뜨면 목표 FPS 에 못 미친다)
+    struct Best {
+        DWORD hz = 0;
+        POINT origin{200, 200};
+    } best;
+    EnumDisplayMonitors(nullptr, nullptr, [](HMONITOR mon, HDC, LPRECT, LPARAM lp) -> BOOL {
+        auto* b = reinterpret_cast<Best*>(lp);
+        MONITORINFOEXW mi{};
+        mi.cbSize = sizeof(mi);
+        DEVMODEW dm{};
+        dm.dmSize = sizeof(dm);
+        if (GetMonitorInfoW(mon, &mi) && EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) &&
+            dm.dmDisplayFrequency > b->hz) {
+            b->hz = dm.dmDisplayFrequency;
+            b->origin = {mi.rcWork.left + 200, mi.rcWork.top + 200};
+        }
+        return TRUE;
+    }, reinterpret_cast<LPARAM>(&best));
+    HWND hwnd = CreateWindowW(L"LfcTestApp", title, WS_OVERLAPPEDWINDOW | WS_VISIBLE, best.origin.x, best.origin.y,
+                              r.right - r.left, r.bottom - r.top, nullptr, nullptr, wc.hInstance, nullptr);
 
     std::unique_ptr<Renderer> renderer;
     if (mode == L"gl") renderer = std::make_unique<GlRenderer>();
-    else renderer = std::make_unique<D3D11Renderer>();
+    else {
+        auto d3d = std::make_unique<D3D11Renderer>();
+        d3d->presentTest = presentTest;
+        renderer = std::move(d3d);
+    }
     if (!renderer->Init(hwnd)) {
         std::printf("renderer init failed\n");
         return 1;

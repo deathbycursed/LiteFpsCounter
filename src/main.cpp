@@ -35,7 +35,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
 
     if (help) {
         lfc::ConsoleOpen();
-        lfc::ConsoleWrite(L"LiteFpsCounter 0.3.0\n"
+        lfc::ConsoleWrite(L"LiteFpsCounter 0.3.1\n"
                           L"  (옵션 없음)      트레이 상주 + 오버레이\n"
                           L"  --cli            콘솔 진단 출력 함께 실행\n"
                           L"  --list-events    해석된 ETW Provider / 이벤트 ID 출력\n"

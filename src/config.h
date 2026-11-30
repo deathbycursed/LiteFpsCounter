@@ -25,6 +25,8 @@ struct Config {
     bool showFrametime = true;
     bool showLow1 = true;
     bool showLow01 = true;
+    bool showTech = true;     // 상세 모드: 업스케일러·프레임 생성 기술 이름 (DLSS / FSR / XeSS, "DLSS FG ×4")
+    bool showBaseFps = true;  // 프레임 생성 중 생성 전 FPS (컴팩트 "240 / 60", 상세 "생성 전 60 FPS")
 
     // 외형 (px 값은 100% 배율 기준, 모니터 DPI 에 맞춰 확대)
     std::wstring fontName = L"Consolas";

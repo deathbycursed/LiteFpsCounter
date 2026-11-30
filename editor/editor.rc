@@ -18,7 +18,8 @@ BEGIN
     CONTROL         "", IDC_PREVIEW, "Static", SS_OWNERDRAW, 7, 7, 456, 112
     LTEXT           "미리보기 배경", -1, 7, 125, 50, 8
     COMBOBOX        IDC_PREVIEW_BG, 58, 123, 110, 60, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
-    LTEXT           "", IDC_SIZEINFO, 175, 125, 288, 8
+    LTEXT           "", IDC_SIZEINFO, 175, 125, 198, 8
+    AUTOCHECKBOX    "프레임 생성 예시", IDC_PREVIEW_FG, 378, 124, 85, 10
 
     // ---- 글자 ----
     GROUPBOX        "글자", -1, 7, 140, 150, 120
@@ -81,11 +82,13 @@ BEGIN
     AUTOCHECKBOX    "프레임타임", IDC_SHOW_MS, 58, 277, 60, 10
     AUTOCHECKBOX    "1% Low", IDC_SHOW_LOW1, 122, 277, 50, 10
     AUTOCHECKBOX    "0.1% Low", IDC_SHOW_LOW01, 176, 277, 60, 10
-    LTEXT           "갱신 주기", -1, 14, 296, 40, 8
-    COMBOBOX        IDC_REFRESH, 58, 294, 70, 60, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
-    LTEXT           "유휴 상태", -1, 140, 296, 40, 8
-    COMBOBOX        IDC_IDLE, 184, 294, 90, 60, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
-    LTEXT           "켜기/끄기 · 자동 실행은 트레이 아이콘에서 합니다.", -1, 14, 314, 290, 8
+    AUTOCHECKBOX    "기술 이름 (DLSS · FSR · XeSS)", IDC_SHOW_TECH, 14, 290, 125, 10
+    AUTOCHECKBOX    "프레임 생성 전 FPS", IDC_SHOW_BASE, 144, 290, 100, 10
+    LTEXT           "갱신 주기", -1, 14, 306, 40, 8
+    COMBOBOX        IDC_REFRESH, 58, 304, 70, 60, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "유휴 상태", -1, 140, 306, 40, 8
+    COMBOBOX        IDC_IDLE, 184, 304, 90, 60, CBS_DROPDOWNLIST | WS_VSCROLL | WS_TABSTOP
+    LTEXT           "켜기/끄기 · 자동 실행은 트레이 아이콘에서 합니다.", -1, 14, 320, 290, 8
 
     // ---- 단축키 ----
     GROUPBOX        "단축키 (Backspace = 끄기)", -1, 319, 264, 144, 66

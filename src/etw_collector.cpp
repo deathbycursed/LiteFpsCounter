@@ -1,4 +1,5 @@
 #include "etw_collector.h"
+#include "framegen.h"
 
 #include <tdh.h>
 
@@ -15,6 +16,16 @@ constexpr GUID kDxgiGuid = {0xCA11C036, 0x0102, 0x4A2D, {0xA6, 0xAD, 0xF0, 0x3C,
 constexpr GUID kD3d9Guid = {0x783ACA0A, 0x790E, 0x4D7F, {0x84, 0x51, 0xAA, 0x85, 0x05, 0x11, 0xC6, 0xB9}};
 constexpr GUID kDxgkGuid = {0x802EC45A, 0x1E99, 0x4B83, {0x99, 0x20, 0x87, 0xC9, 0x82, 0x77, 0xBA, 0x9D}};
 constexpr GUID kDwmGuid  = {0x9E9BBA3C, 0x2E38, 0x40CB, {0x99, 0xF4, 0x9E, 0x82, 0x81, 0x42, 0x51, 0x64}};
+// 업스케일러·프레임 생성 감지용 보조 Provider
+constexpr GUID kKprocGuid = {0x22FB2CD6, 0x0E7B, 0x422B, {0xA0, 0xC7, 0x2F, 0xAD, 0x1F, 0xD0, 0xE7, 0x16}}; // Microsoft-Windows-Kernel-Process
+constexpr GUID kPclGuid   = {0x0D216F06, 0x82A6, 0x4D49, {0xBC, 0x4F, 0x8F, 0x38, 0xAE, 0x56, 0xEF, 0xAB}}; // NVIDIA PCL (Reflex), TraceLogging
+constexpr GUID kIpmGuid   = {0xECAA4712, 0x4644, 0x442F, {0xB9, 0x4C, 0xA3, 0x2F, 0x6C, 0xF8, 0xA4, 0x99}}; // Intel-PresentMon
+
+// Kernel-Process 이벤트 ID (WINEVENT_KEYWORD_PROCESS 0x10 / WINEVENT_KEYWORD_IMAGE 0x40)
+constexpr USHORT kKprocStart = 1, kKprocStop = 2, kKprocImageLoad = 5, kKprocImageUnload = 6;
+// Intel-PresentMon: PresentFrameType_Info (v0/v1 모두 {UINT32 FrameId; UINT8 FrameType; ...}, pack 1),
+// AppPresentStart_Info {UINT32 FrameId}
+constexpr USHORT kIpmFrameType = 1, kIpmAppPresentStart = 56;
 
 constexpr UCHAR kOpInfo = 0;   // win:Info
 constexpr UCHAR kOpStart = 1;  // win:Start
@@ -157,6 +168,24 @@ size_t PointerSize(const EVENT_RECORD* rec) noexcept {
     return (rec->EventHeader.Flags & EVENT_HEADER_FLAG_32_BIT_HEADER) ? 4 : 8;
 }
 
+void SetPlan(ProviderPlan& p, const wchar_t* name, const GUID& g, UCHAR level, ULONGLONG kw,
+             std::initializer_list<USHORT> list) {
+    p.name = name;
+    p.guid = g;
+    p.level = level;
+    p.anyKeyword = kw;
+    p.eventIds.assign(list.begin(), list.end());
+    p.resolvedFromManifest = false;
+}
+
+void AddAuxProviders(ResolvedProviders& rp) {
+    SetPlan(rp.kproc, L"Microsoft-Windows-Kernel-Process", kKprocGuid, TRACE_LEVEL_INFORMATION, 0x50,
+            {kKprocStart, kKprocStop, kKprocImageLoad, kKprocImageUnload});
+    // TraceLogging 이벤트는 ID 가 모두 0 이라 ID 필터를 쓰지 않는다 (PID 필터만)
+    SetPlan(rp.pcl, L"NVIDIA-PCL (Reflex)", kPclGuid, TRACE_LEVEL_VERBOSE, 0, {});
+    SetPlan(rp.ipm, L"Intel-PresentMon", kIpmGuid, TRACE_LEVEL_INFORMATION, 0x21, {kIpmFrameType, kIpmAppPresentStart});
+}
+
 } // namespace
 
 // ---------------------------------------------------------------------------
@@ -209,6 +238,7 @@ ResolvedProviders ResolveProviders() {
         };
         ResolveOne(rp.dwm, w, std::size(w), 0);
     }
+    AddAuxProviders(rp);
     return rp;
 }
 
@@ -230,26 +260,20 @@ ResolvedProviders BuiltinProviders() {
     ids.dxgkFlipMpo = 252;
     ids.dwmSchedulePresent = 15;
 
-    auto plan = [](ProviderPlan& p, const wchar_t* name, const GUID& g, ULONGLONG kw, std::initializer_list<USHORT> list) {
-        p.name = name;
-        p.guid = g;
-        p.level = TRACE_LEVEL_INFORMATION;
-        p.anyKeyword = kw;
-        p.eventIds.assign(list.begin(), list.end());
-        p.resolvedFromManifest = false;
-    };
-    plan(rp.dxgi, L"Microsoft-Windows-DXGI", kDxgiGuid, 0x8000000000000002ull, {42, 43, 55, 56});
-    plan(rp.d3d9, L"Microsoft-Windows-D3D9", kD3d9Guid, 0x8000000000000002ull, {1, 2});
+    constexpr UCHAR kInfo = TRACE_LEVEL_INFORMATION;
+    SetPlan(rp.dxgi, L"Microsoft-Windows-DXGI", kDxgiGuid, kInfo, 0x8000000000000002ull, {42, 43, 55, 56});
+    SetPlan(rp.d3d9, L"Microsoft-Windows-D3D9", kD3d9Guid, kInfo, 0x8000000000000002ull, {1, 2});
     // Base | Present (Performance 채널 키워드 제외)
-    plan(rp.dxgk, L"Microsoft-Windows-DxgKrnl", kDxgkGuid, 0x0000000008000001ull, {184, 168, 166, 252});
-    plan(rp.dwm, L"Microsoft-Windows-Dwm-Core", kDwmGuid, 0x8000000000000080ull, {15});
+    SetPlan(rp.dxgk, L"Microsoft-Windows-DxgKrnl", kDxgkGuid, kInfo, 0x0000000008000001ull, {184, 168, 166, 252});
+    SetPlan(rp.dwm, L"Microsoft-Windows-Dwm-Core", kDwmGuid, kInfo, 0x8000000000000080ull, {15});
+    AddAuxProviders(rp);
     return rp;
 }
 
 std::wstring DescribeProviders(const ResolvedProviders& rp) {
     std::wstring s;
     wchar_t line[512];
-    for (const ProviderPlan* p : {&rp.dxgi, &rp.d3d9, &rp.dxgk, &rp.dwm}) {
+    for (const ProviderPlan* p : {&rp.dxgi, &rp.d3d9, &rp.dxgk, &rp.dwm, &rp.kproc, &rp.pcl, &rp.ipm}) {
         swprintf_s(line, L"%-28s %s  level=%u  keyword=0x%016llX  source=%s\n    event ids:", p->name,
                    GuidToString(p->guid).c_str(), p->level, p->anyKeyword,
                    p->resolvedFromManifest ? L"manifest(TDH)" : L"built-in");
@@ -322,10 +346,13 @@ bool EtwCollector::Start(std::wstring* error) {
     }
 
     int enabled = 0;
-    for (int i = 0; i < kProviderCount; ++i) {
+    for (int i = 0; i <= kDwm; ++i) {
         enabled_[i] = EnableProvider(Plan(i), nullptr, 0, true);
         if (enabled_[i]) ++enabled;
     }
+    // 프로세스 DLL 감시는 측정 일시정지 중에도 켜 둔다 (게임 시작 시 불러오는 DLL 을 놓치지 않도록.
+    // 프로세스 시작·종료와 DLL 로드 때만 생기는 드문 이벤트). PCL / Intel-PresentMon 은 대상별로 켠다.
+    enabled_[kKproc] = EnableProvider(Plan(kKproc), nullptr, 0, true);
     if (enabled == 0) {
         if (error) *error = L"ETW Provider를 하나도 활성화하지 못했습니다.\n" + enableLog_;
         Stop();
@@ -363,13 +390,17 @@ const ProviderPlan& EtwCollector::Plan(int i) const {
     case kDxgi: return providers_.dxgi;
     case kD3d9: return providers_.d3d9;
     case kDxgk: return providers_.dxgk;
+    case kKproc: return providers_.kproc;
+    case kPcl: return providers_.pcl;
+    case kIpm: return providers_.ipm;
     default: return providers_.dwm;
     }
 }
 
 bool EtwCollector::EnableProvider(const ProviderPlan& plan, const uint32_t* pids, size_t pidCount, bool log) {
-    // EVENT_FILTER_TYPE_EVENT_ID: 필요한 이벤트 ID만 세션으로 전달 (Windows 8.1+)
+    // EVENT_FILTER_TYPE_EVENT_ID: 필요한 이벤트 ID만 세션으로 전달 (Windows 8.1+). ID 목록이 없으면(TraceLogging) PID 필터만
     const size_t count = std::min<size_t>(plan.eventIds.size(), MAX_EVENT_FILTER_EVENT_ID_COUNT);
+    const bool idFilter = count > 0;
     BYTE idBuf[offsetof(EVENT_FILTER_EVENT_ID, Events) + sizeof(USHORT) * MAX_EVENT_FILTER_EVENT_ID_COUNT]{};
     auto* f = reinterpret_cast<EVENT_FILTER_EVENT_ID*>(idBuf);
     f->FilterIn = TRUE;
@@ -382,13 +413,18 @@ bool EtwCollector::EnableProvider(const ProviderPlan& plan, const uint32_t* pids
     const size_t npid = std::min<size_t>(pidCount, MAX_EVENT_FILTER_PID_COUNT);
     for (size_t i = 0; i < npid; ++i) pidBuf[i] = pids[i];
 
+    // fd[0] = 이벤트 ID, fd[1] = PID. ID 필터가 없으면 PID 필터만 앞에 둔다.
     EVENT_FILTER_DESCRIPTOR fd[2]{};
-    fd[0].Ptr = reinterpret_cast<ULONGLONG>(idBuf);
-    fd[0].Size = static_cast<ULONG>(offsetof(EVENT_FILTER_EVENT_ID, Events) + sizeof(USHORT) * std::max<size_t>(count, 1));
-    fd[0].Type = EVENT_FILTER_TYPE_EVENT_ID;
-    fd[1].Ptr = reinterpret_cast<ULONGLONG>(pidBuf);
-    fd[1].Size = static_cast<ULONG>(sizeof(ULONG) * npid);
-    fd[1].Type = EVENT_FILTER_TYPE_PID;
+    EVENT_FILTER_DESCRIPTOR* idDesc = &fd[0];
+    EVENT_FILTER_DESCRIPTOR* pidDesc = idFilter ? &fd[1] : &fd[0];
+    if (idFilter) {
+        idDesc->Ptr = reinterpret_cast<ULONGLONG>(idBuf);
+        idDesc->Size = static_cast<ULONG>(offsetof(EVENT_FILTER_EVENT_ID, Events) + sizeof(USHORT) * count);
+        idDesc->Type = EVENT_FILTER_TYPE_EVENT_ID;
+    }
+    pidDesc->Ptr = reinterpret_cast<ULONGLONG>(pidBuf);
+    pidDesc->Size = static_cast<ULONG>(sizeof(ULONG) * npid);
+    pidDesc->Type = EVENT_FILTER_TYPE_PID;
 
     GUID g = plan.guid;
     auto enable = [&](ULONG filters) {
@@ -399,10 +435,11 @@ bool EtwCollector::EnableProvider(const ProviderPlan& plan, const uint32_t* pids
         return EnableTraceEx2(session_, &g, EVENT_CONTROL_CODE_ENABLE_PROVIDER, plan.level, plan.anyKeyword, 0, 0,
                               &params);
     };
-    const wchar_t* mode = L"event-id + pid filter";
+    const ULONG idCount = idFilter ? 1 : 0;
+    const wchar_t* mode = idFilter ? L"event-id + pid filter" : L"pid filter";
     bool pidUsed = npid > 0;
-    ULONG st = pidUsed ? enable(2) : ERROR_INVALID_PARAMETER;
-    if (st != ERROR_SUCCESS) {
+    ULONG st = pidUsed ? enable(idCount + 1) : ERROR_INVALID_PARAMETER;
+    if (st != ERROR_SUCCESS && idFilter) {
         pidUsed = false;
         st = enable(1);
         mode = L"event-id filter";
@@ -428,19 +465,43 @@ void EtwCollector::DisableProvider(int i) {
     enabled_[i] = false;
 }
 
+void EtwCollector::EnableForTarget(int i) {
+    DisableProvider(i); // 필터 교체를 확실히 하기 위해 끄고 다시 켠다
+    enabled_[i] = EnableProvider(Plan(i), filterPidCount_ ? filterPids_ : nullptr, filterPidCount_, false);
+}
+
 bool EtwCollector::ConfigureTarget(const uint32_t* pids, size_t count) {
     if (session_ == 0) return false;
     // PID 가 8개를 넘으면(브라우저 등) Provider 측 필터를 쓰지 않고 콜백에서 거른다
     const bool usePidFilter = count > 0 && count <= MAX_EVENT_FILTER_PID_COUNT;
+    filterPidCount_ = usePidFilter ? count : 0;
+    for (size_t k = 0; k < filterPidCount_; ++k) filterPids_[k] = pids[k];
     bool pidFiltered = usePidFilter;
     for (int i : {kDxgi, kD3d9}) {
-        DisableProvider(i); // 필터 교체를 확실히 하기 위해 끄고 다시 켠다
-        enabled_[i] = EnableProvider(Plan(i), usePidFilter ? pids : nullptr, usePidFilter ? count : 0, false);
+        EnableForTarget(i);
         pidFiltered = pidFiltered && lastPidFiltered_;
     }
     for (int i : {kDxgk, kDwm})
         if (!enabled_[i]) enabled_[i] = EnableProvider(Plan(i), nullptr, 0, false);
+    if (wantIpm_) EnableForTarget(kIpm);
+    else DisableProvider(kIpm);
+    if (wantPcl_) EnableForTarget(kPcl);
+    else DisableProvider(kPcl);
     return pidFiltered;
+}
+
+void EtwCollector::SetFrameGenProviders(bool ipm, bool pcl) {
+    if (session_ == 0) return;
+    if (ipm != wantIpm_) {
+        wantIpm_ = ipm;
+        if (ipm) EnableForTarget(kIpm);
+        else DisableProvider(kIpm);
+    }
+    if (pcl != wantPcl_) {
+        wantPcl_ = pcl;
+        if (pcl) EnableForTarget(kPcl);
+        else DisableProvider(kPcl);
+    }
 }
 
 void EtwCollector::TrimProviders(int lockedTier) {
@@ -451,7 +512,28 @@ void EtwCollector::TrimProviders(int lockedTier) {
 }
 
 void EtwCollector::DisableAll() {
-    for (int i = 0; i < kProviderCount; ++i) DisableProvider(i);
+    for (int i = 0; i < kProviderCount; ++i)
+        if (i != kKproc) DisableProvider(i);
+}
+
+uint32_t EtwCollector::TechForPids(const uint32_t* sortedPids, size_t count) const {
+    uint32_t mask = 0;
+    for (const auto& slot : techSlots_) {
+        const uint64_t v = slot.load(std::memory_order_acquire);
+        const uint32_t pid = static_cast<uint32_t>(v >> 32);
+        if (pid != 0 && std::binary_search(sortedPids, sortedPids + count, pid)) mask |= static_cast<uint32_t>(v);
+    }
+    return TechFromDllMask(mask);
+}
+
+bool EtwCollector::StartedAfterImageWatch(uint32_t pid) const {
+    // 프로세스 핸들을 열지 않고, 감시 시작 후 본 ProcessStart 이벤트 기록(최근 512개)으로만 판단한다.
+    // 살아 있는 PID 는 재사용될 수 없으므로 기록에 있으면 그 프로세스는 감시 시작 뒤에 실행된 것이다.
+    // 오래돼서 기록에서 밀려나면 "모름"으로 보고 Reflex 마커를 받는 쪽(안전한 쪽)으로 동작한다.
+    if (!enabled_[kKproc] || pid == 0) return false;
+    for (const auto& s : started_)
+        if (s.load(std::memory_order_acquire) == pid) return true;
+    return false;
 }
 
 int EtwCollector::EnabledCount() const {
@@ -496,6 +578,8 @@ EtwCollector::Stats EtwCollector::GetStats() {
     s.dropped = dropped_.load(std::memory_order_relaxed);
     s.dwmDuplicates = dwmDuplicates_.load(std::memory_order_relaxed);
     s.dwmOtherOutput = dwmOtherOutput_.load(std::memory_order_relaxed);
+    s.markers = markers_.load(std::memory_order_relaxed);
+    s.frameTypes = frameTypes_.load(std::memory_order_relaxed);
     if (session_ != 0) {
         PrepareProps(propsBuf_);
         auto* p = reinterpret_cast<EVENT_TRACE_PROPERTIES*>(propsBuf_.data());
@@ -558,8 +642,8 @@ void WINAPI EtwCollector::OnEventRecord(PEVENT_RECORD rec) {
     static_cast<EtwCollector*>(rec->UserContext)->HandleEvent(rec);
 }
 
-void EtwCollector::Push(uint64_t qpc, uint32_t pid, FrameKind kind) noexcept {
-    FrameEvent e{qpc, pid, kind, {}};
+void EtwCollector::Push(uint64_t qpc, uint32_t pid, FrameKind kind, uint8_t frameType, uint8_t origin) noexcept {
+    FrameEvent e{qpc, pid, kind, frameType, origin, 0};
     if (ring_.Push(e))
         pushed_.store(pushed_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
     else
@@ -589,6 +673,13 @@ void EtwCollector::HandleEvent(const EVENT_RECORD* rec) noexcept {
             }
             slot.tid = tid;
             slot.qpc = ts;
+            // 같은 스레드가 Present 직전에 남긴 Intel-PresentMon 프레임 종류 (실제/생성 프레임)
+            slot.frameType = FrameTypeTag::None;
+            PendingFrameType& ft = frameTypePending_[PendingSlot(tid)];
+            if (ft.tid == tid) {
+                slot.frameType = ft.type;
+                ft.tid = 0;
+            }
         } else if (id == ids.dxgiPresentStop || id == ids.dxgiMpoStop) {
             PendingPresent& slot = dxgiPending_[PendingSlot(tid)];
             if (slot.tid != tid) return;
@@ -596,7 +687,28 @@ void EtwCollector::HandleEvent(const EVENT_RECORD* rec) noexcept {
             int32_t hr = 0;
             ReadAt(rec, 0, &hr);
             if (hr < 0) return; // DXGI_ERROR_WAS_STILL_DRAWING 등 실패한 Present 제외
-            Push(slot.qpc, pid, FrameKind::Dxgi);
+            Push(slot.qpc, pid, FrameKind::Dxgi, slot.frameType);
+        }
+        return;
+    }
+    case 0x22FB2CD6: // Microsoft-Windows-Kernel-Process
+        if (IsEqualGUID(h.ProviderId, kKprocGuid)) HandleKernelProcess(rec);
+        return;
+    case 0x0D216F06: // NVIDIA PCL (Reflex 지연 마커)
+        if (IsEqualGUID(h.ProviderId, kPclGuid) && PidMatches(pid)) HandlePcl(rec);
+        return;
+    case 0xECAA4712: { // Intel-PresentMon
+        if (!IsEqualGUID(h.ProviderId, kIpmGuid) || !PidMatches(pid)) return;
+        if (id == kIpmFrameType) {
+            uint8_t type = 0;
+            if (!ReadAt(rec, 4, &type)) return;
+            frameTypes_.store(frameTypes_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+            PendingFrameType& ft = frameTypePending_[PendingSlot(tid)];
+            ft.tid = tid;
+            ft.type = type;
+        } else if (id == kIpmAppPresentStart) {
+            markers_.store(markers_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+            Push(ts, pid, FrameKind::AppMarker, 0, MarkerOrigin::IntelAppPresent);
         }
         return;
     }
@@ -658,6 +770,79 @@ void EtwCollector::HandleEvent(const EVENT_RECORD* rec) noexcept {
     default:
         return;
     }
+}
+
+void EtwCollector::HandleKernelProcess(const EVENT_RECORD* rec) noexcept {
+    const USHORT id = rec->EventHeader.EventDescriptor.Id;
+    if (id == kKprocStart || id == kKprocStop) {
+        // 페이로드 첫 필드 = ProcessID. PID 재사용에 대비해 시작·종료 모두 DLL 기록을 지운다
+        uint32_t pid = 0;
+        if (!ReadAt(rec, 0, &pid) || pid == 0) return;
+        TechClear(pid);
+        if (id == kKprocStart) {
+            started_[startedNext_].store(pid, std::memory_order_release);
+            startedNext_ = (startedNext_ + 1) % kStartedSlots;
+        }
+        return;
+    }
+    if (id != kKprocImageLoad && id != kKprocImageUnload) return;
+    // ImageLoad/Unload: ImageBase(ptr) ImageSize(ptr) ProcessID(u32) ImageCheckSum(u32) TimeDateStamp(u32)
+    //                   DefaultBase(ptr) ImageName(wstring)
+    const size_t ps = PointerSize(rec);
+    uint32_t pid = 0;
+    if (!ReadAt(rec, 2 * ps, &pid) || pid == 0) return;
+    const size_t nameOff = 3 * ps + 12;
+    if (rec->UserData == nullptr || nameOff >= rec->UserDataLength) return;
+    wchar_t path[512];
+    const size_t chars = std::min<size_t>((rec->UserDataLength - nameOff) / sizeof(wchar_t), std::size(path));
+    std::memcpy(path, static_cast<const BYTE*>(rec->UserData) + nameOff, chars * sizeof(wchar_t));
+    const uint32_t bit = KnownDllBit(path, chars);
+    if (bit) TechUpdate(pid, bit, id == kKprocImageLoad);
+}
+
+void EtwCollector::HandlePcl(const EVENT_RECORD* rec) noexcept {
+    // TraceLogging: 이벤트 이름·필드 배치가 확장 데이터(메타데이터)에 실려 온다
+    for (USHORT i = 0; i < rec->ExtendedDataCount; ++i) {
+        const EVENT_HEADER_EXTENDED_DATA_ITEM& x = rec->ExtendedData[i];
+        if (x.ExtType != EVENT_HEADER_EXT_TYPE_EVENT_SCHEMA_TL) continue;
+        PclMarker m;
+        if (!ParsePclMarker(reinterpret_cast<const uint8_t*>(static_cast<uintptr_t>(x.DataPtr)), x.DataSize,
+                            static_cast<const uint8_t*>(rec->UserData), rec->UserDataLength, &m))
+            return;
+        if (m.marker != kPclPresentStart) return;
+        const uint32_t pid = rec->EventHeader.ProcessId;
+        if (m.hasFrameId) {
+            if (pid == pclLastPid_ && m.frameId == pclLastFrameId_) return; // 같은 프레임 중복 보고
+            pclLastPid_ = pid;
+            pclLastFrameId_ = m.frameId;
+        }
+        markers_.store(markers_.load(std::memory_order_relaxed) + 1, std::memory_order_relaxed);
+        Push(static_cast<uint64_t>(rec->EventHeader.TimeStamp.QuadPart), pid, FrameKind::AppMarker, 0,
+             MarkerOrigin::ReflexPcl);
+        return;
+    }
+}
+
+void EtwCollector::TechUpdate(uint32_t pid, uint32_t bit, bool set) noexcept {
+    size_t freeSlot = kTechSlots;
+    for (size_t i = 0; i < kTechSlots; ++i) {
+        const uint64_t v = techSlots_[i].load(std::memory_order_relaxed);
+        const uint32_t p = static_cast<uint32_t>(v >> 32);
+        if (p == pid) {
+            const uint32_t mask = set ? (static_cast<uint32_t>(v) | bit) : (static_cast<uint32_t>(v) & ~bit);
+            techSlots_[i].store(mask ? ((static_cast<uint64_t>(pid) << 32) | mask) : 0, std::memory_order_release);
+            return;
+        }
+        if (p == 0 && freeSlot == kTechSlots) freeSlot = i;
+    }
+    if (set && freeSlot < kTechSlots)
+        techSlots_[freeSlot].store((static_cast<uint64_t>(pid) << 32) | bit, std::memory_order_release);
+}
+
+void EtwCollector::TechClear(uint32_t pid) noexcept {
+    for (auto& slot : techSlots_)
+        if (static_cast<uint32_t>(slot.load(std::memory_order_relaxed) >> 32) == pid)
+            slot.store(0, std::memory_order_release);
 }
 
 } // namespace lfc

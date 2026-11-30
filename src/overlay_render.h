@@ -1,5 +1,6 @@
 #pragma once
 #include "config.h"
+#include "framegen.h"
 #include "metrics.h"
 
 #include <string>
@@ -7,10 +8,21 @@
 
 namespace lfc {
 
+// 오버레이에 표시할 값
+struct OverlayStats {
+    MetricsSnapshot shown;  // 화면에 나간 프레임 (프레임 생성 시 생성 프레임 포함)
+    bool idle = true;
+    FrameGenState fg;       // 프레임 생성 감지 결과
+    MetricsSnapshot base;   // 생성 전 = 게임이 실제로 렌더링한 프레임
+    std::wstring tech;      // 기술 이름 (예: "DLSS FG ×4"), 빈 문자열이면 표시 안 함
+};
+
 // 오버레이에 표시할 줄 구성. 실제 오버레이(LiteFpsCounter)와 설정 편집기 미리보기(LiteFpsConfig)가
 // 같은 규칙을 써서 미리보기 = 실제 화면이 되도록 한다.
-void FormatOverlayLines(const Config& c, const MetricsSnapshot& s, bool idle, std::wstring* line1,
-                        std::wstring* line2);
+//   컴팩트          : "240" (프레임 생성 시 "240 / 60")
+//   상세 2줄        : "240 FPS (4.2 ms)  DLSS FG ×4" / "생성 전 60 FPS | 1% 52 | 0.1% 48"
+// 프레임 생성 중이면 Low 는 생성 전 프레임 기준 (생성 프레임은 체감 끊김을 가린다).
+void FormatOverlayLines(const Config& c, const OverlayStats& s, std::wstring* line1, std::wstring* line2);
 
 // GDI 그레이스케일 AA 글리프 마스크 → 32비트 프리멀티플라이드 BGRA 비트맵 합성.
 // 결과는 Dc() 에 선택된 DIB 의 (0,0)-(Width, Height) 영역 (UpdateLayeredWindow / AlphaBlend 용).
@@ -49,8 +61,8 @@ private:
     void EnsureFont(const Config& cfg, UINT dpi);
     bool EnsureSurface(int w, int h);
     void ReleaseSurface();
-    void EnsureGlyphCache(const Config& cfg, int ol);
-    const Glyph& GetGlyph(wchar_t c, const Config& cfg, int ol);
+    void EnsureGlyphCache(const Config& cfg, int ol, int extra);
+    const Glyph& GetGlyph(wchar_t c, const Config& cfg, int ol, int extra);
     void ReleaseTileSurface();
 
     HDC memDC_ = nullptr;
@@ -69,8 +81,11 @@ private:
     // 글리프 캐시
     bool glyphCacheEnabled_ = true;
     Glyph glyphs_[128];
+    std::vector<std::pair<wchar_t, Glyph>> extraGlyphs_; // ASCII 밖 문자
+    std::vector<INT> dx_; // 줄의 문자별 누적 폭 (GetTextExtentExPoint)
     uint32_t glyphGen_ = UINT32_MAX;
     int glyphOl_ = -1;
+    int glyphExtra_ = INT32_MIN; // 글자 간격 (대체 글꼴 글리프 모양에 영향)
     OutlineMode glyphMode_ = OutlineMode::None;
     HDC tileDC_ = nullptr;
     HBITMAP tileDib_ = nullptr;

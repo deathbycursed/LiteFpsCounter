@@ -7,6 +7,7 @@
 #define IDC_PREVIEW             1001
 #define IDC_PREVIEW_BG          1002
 #define IDC_SIZEINFO            1003
+#define IDC_PREVIEW_FG          1004
 
 // 글자
 #define IDC_FONT                1010
@@ -49,6 +50,8 @@
 #define IDC_SHOW_LOW01          1073
 #define IDC_REFRESH             1074
 #define IDC_IDLE                1075
+#define IDC_SHOW_TECH           1076
+#define IDC_SHOW_BASE           1077
 
 // 단축키
 #define IDC_HK_TOGGLE           1080

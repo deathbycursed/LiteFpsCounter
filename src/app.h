@@ -2,6 +2,7 @@
 #include "common.h"
 #include "config.h"
 #include "etw_collector.h"
+#include "framegen.h"
 #include "metrics.h"
 #include "overlay.h"
 #include "source_selector.h"
@@ -72,9 +73,20 @@ private:
     void EndEditorSession();  // 편집기 닫힘 → 단축키 다시 등록
 
     void PrintStatus(uint64_t nowQpc);
+    uint64_t lastStatusCycles_ = 0; // 진단: 메인 스레드 사이클
+    uint32_t foregroundEvents_ = 0; // 진단: 포그라운드 변경 처리 횟수
     bool EnsureCom();
     void ScheduleTrim();
     void UpdateDwmTargetHz();
+
+    // 프레임 생성 / 업스케일러
+    void ResetFrameGen();
+    void ResetBaseStream();
+    void OnBaseMarker(const FrameEvent& e, uint64_t now);
+    void OnShownFrame(const FrameEvent& e, uint64_t now);
+    void PushBase(const FrameEvent& e);
+    void UpdateFrameGen(uint64_t now, uint64_t freq);
+    void UpdateFrameGenProviders();
 
     HINSTANCE inst_ = nullptr;
     HWND wnd_ = nullptr;
@@ -110,6 +122,20 @@ private:
 
     MetricsSnapshot snap_;
     bool idle_ = true;
+
+    // 생성 전(게임이 실제로 렌더링한) 프레임 집계. 프레임 생성 게임에서만 쓰므로 처음 필요할 때 할당.
+    enum class BaseSource : uint8_t { None, FrameType, Marker };
+    BaseSource baseSource_ = BaseSource::None; // FrameType: Present 마다 실제/생성 꼬리표, Marker: Reflex 등 마커
+    uint8_t markerOrigin_ = 0;                 // 사용 중인 마커 출처 (Reflex PCL 우선)
+    uint8_t fgTag_ = 0;                        // 관측된 생성 프레임 종류 (FrameTypeTag)
+    uint64_t lastTagQpc_ = 0, lastMarkerQpc_ = 0;
+    std::unique_ptr<MetricsEngine> baseMetrics_;
+    std::vector<FrameEvent> heldBase_;
+    size_t heldBaseCount_ = 0;
+    MetricsSnapshot baseSnap_;
+    FrameGenState fg_;
+    uint32_t tech_ = 0;           // 대상이 불러온 업스케일·프레임 생성 DLL (Tech::)
+    bool targetObserved_ = false; // 대상이 DLL 감시 시작 후 실행됨 (= DLL 정보가 완전함)
 
     HICON trayIconOn_ = nullptr;
     HICON trayIconOff_ = nullptr;

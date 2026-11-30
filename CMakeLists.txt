@@ -40,6 +40,7 @@ add_library(lfc_core STATIC
   src/config.cpp
   src/hotkey.cpp
   src/overlay_render.cpp
+  src/framegen.cpp
 )
 target_include_directories(lfc_core PUBLIC src)
 target_link_libraries(lfc_core PUBLIC tdh advapi32 user32 gdi32)
@@ -89,8 +90,13 @@ target_link_libraries(LiteFpsConfig PRIVATE delayimp)
 add_executable(lfc_tests tests/tests.cpp)
 target_link_libraries(lfc_tests PRIVATE lfc_core)
 
-# 검증용 고정 FPS 렌더러 (D3D11 / OpenGL)
+# 검증용 고정 FPS 렌더러 (D3D11 / OpenGL, 프레임 생성 시뮬레이션)
 add_executable(lfc_testapp tests/lfc_testapp.cpp)
+target_link_libraries(lfc_testapp PRIVATE advapi32)
+# 프레임 생성 시뮬레이션용 빈 DLL (이름만 DLSS 프레임 생성 DLL 과 같음, 배포하지 않음)
+add_library(nvngx_dlssg SHARED tests/dummy_dll.cpp)
+set_target_properties(nvngx_dlssg PROPERTIES PREFIX "" OUTPUT_NAME nvngx_dlssg)
+add_dependencies(lfc_testapp nvngx_dlssg)
 
 enable_testing()
 add_test(NAME lfc_tests COMMAND lfc_tests)

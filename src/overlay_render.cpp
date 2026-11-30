@@ -26,26 +26,34 @@ std::wstring Join(const std::vector<std::wstring>& parts, const std::wstring& se
 
 } // namespace
 
-void FormatOverlayLines(const Config& c, const MetricsSnapshot& s, bool idle, std::wstring* line1,
-                        std::wstring* line2) {
-    const bool live = !idle && s.hasData;
+void FormatOverlayLines(const Config& c, const OverlayStats& st, std::wstring* line1, std::wstring* line2) {
+    const MetricsSnapshot& s = st.shown;
+    const bool live = !st.idle && s.hasData;
     const bool zero = !live && c.idleMode == IdleMode::ZeroFps;
+    // 프레임 생성 전 FPS: 감지됐을 때만 (꺼져 있으면 기존 표시와 같다)
+    const bool fgShow = live && c.showBaseFps && st.fg.active && st.base.hasData;
+    const MetricsSnapshot& lowSrc = fgShow ? st.base : s;
+    const std::wstring base = std::to_wstring(st.base.fps);
+    const std::wstring tech = c.showTech && !c.compact ? st.tech : std::wstring();
 
     const std::wstring fps = live ? Pad3(true, s.fps) : (zero ? Pad3(true, 0) : Pad3(false, 0));
     wchar_t msBuf[16];
     if (live) swprintf_s(msBuf, L"%4.1f", s.avgMs);
     else swprintf_s(msBuf, L"%4s", L"--");
     const std::wstring ms = msBuf;
-    const std::wstring low1 = Pad3(live && s.low1Valid, s.low1);
-    const std::wstring low01 = Pad3(live && s.low01Valid, s.low01);
+    const std::wstring low1 = Pad3(live && lowSrc.low1Valid, lowSrc.low1);
+    const std::wstring low01 = Pad3(live && lowSrc.low01Valid, lowSrc.low01);
 
     std::wstring l1, l2;
     if (c.compact) {
         l1 = fps; // FRAPS 스타일: FPS 숫자만
+        if (fgShow) l1 += L" / " + base;
     } else if (c.detailLines == 1) {
         std::vector<std::wstring> parts;
         if (c.showFps) parts.push_back(fps + L" FPS");
         if (c.showFrametime) parts.push_back(ms + L" ms");
+        if (!tech.empty()) parts.push_back(tech);
+        if (fgShow) parts.push_back(L"생성 전 " + base);
         if (c.showLow1) parts.push_back(L"1% " + low1);
         if (c.showLow01) parts.push_back(L"0.1% " + low01);
         l1 = parts.empty() ? fps + L" FPS" : Join(parts, std::wstring(static_cast<size_t>(c.itemSpacing), L' '));
@@ -53,7 +61,9 @@ void FormatOverlayLines(const Config& c, const MetricsSnapshot& s, bool idle, st
         if (c.showFps && c.showFrametime) l1 = fps + L" FPS (" + ms + L" ms)";
         else if (c.showFps) l1 = fps + L" FPS";
         else if (c.showFrametime) l1 = ms + L" ms";
+        if (!tech.empty()) l1 = l1.empty() ? tech : l1 + L"  " + tech;
         std::vector<std::wstring> lows;
+        if (fgShow) lows.push_back(L"생성 전 " + base + L" FPS");
         if (c.showLow1) lows.push_back(L"1% " + low1);
         if (c.showLow01) lows.push_back(L"0.1% " + low01);
         l2 = Join(lows, L" | ");
@@ -171,24 +181,44 @@ void OverlayRenderer::ReleaseTileSurface() {
     }
 }
 
-void OverlayRenderer::EnsureGlyphCache(const Config& cfg, int ol) {
-    if (glyphGen_ == fontGen_ && glyphOl_ == ol && glyphMode_ == cfg.outline) return;
+void OverlayRenderer::EnsureGlyphCache(const Config& cfg, int ol, int extra) {
+    if (glyphGen_ == fontGen_ && glyphOl_ == ol && glyphMode_ == cfg.outline && glyphExtra_ == extra) return;
     for (Glyph& g : glyphs_) g = Glyph{};
+    extraGlyphs_.clear();
     glyphGen_ = fontGen_;
     glyphOl_ = ol;
     glyphMode_ = cfg.outline;
+    glyphExtra_ = extra;
     ReleaseTileSurface(); // 글꼴 크기가 바뀌었을 수 있다
 }
 
-const OverlayRenderer::Glyph& OverlayRenderer::GetGlyph(wchar_t c, const Config& cfg, int ol) {
-    Glyph& g = glyphs_[c & 0x7F];
+const OverlayRenderer::Glyph& OverlayRenderer::GetGlyph(wchar_t c, const Config& cfg, int ol, int extra) {
+    Glyph* slot = nullptr;
+    if (c < 128) {
+        slot = &glyphs_[c];
+    } else {
+        // ASCII 밖 문자 (한글 "생성 전", "×" 등): 쓰는 글자가 몇 개 안 되므로 작은 목록에 둔다
+        for (auto& e : extraGlyphs_)
+            if (e.first == c) return e.second;
+        extraGlyphs_.emplace_back(c, Glyph{});
+        slot = &extraGlyphs_.back().second;
+    }
+    Glyph& g = *slot;
     if (g.ready) return g;
     g.ready = true;
 
     TEXTMETRICW tm{};
     GetTextMetricsW(memDC_, &tm); // memDC_ 에 현재 글꼴이 선택된 상태에서 호출된다
+    // 진행 폭: GetTextExtentPoint32 는 글꼴에 없는 문자(예: Consolas 의 한글)를 대체 글꼴로 잰다
+    // (GetCharWidth32 는 대체 글꼴을 모른다). 글자 간격은 배치 단계에서 더하므로 잠시 0 으로.
+    const int oldExtra = SetTextCharacterExtra(memDC_, 0);
+    SIZE adv{};
+    GetTextExtentPoint32W(memDC_, &c, 1, &adv);
+    SetTextCharacterExtra(memDC_, oldExtra);
+    g.advance = adv.cx;
     const int margin = ol + std::max<int>(2, tm.tmHeight / 4); // 외곽선 + 글리프가 진행 폭 밖으로 튀어나오는 부분
-    const int needW = tm.tmMaxCharWidth + 2 * margin, needH = tm.tmHeight + 2 * margin;
+    const int needW = std::max<int>(tm.tmMaxCharWidth, adv.cx) + std::abs(extra) + 2 * margin;
+    const int needH = tm.tmHeight + 2 * margin;
     if (!tileDib_ || needW > tileW_ || needH > tileH_) {
         ReleaseTileSurface();
         tileDC_ = CreateCompatibleDC(nullptr);
@@ -208,11 +238,10 @@ const OverlayRenderer::Glyph& OverlayRenderer::GetGlyph(wchar_t c, const Config&
         tileOldBmp_ = SelectObject(tileDC_, tileDib_);
     }
     HGDIOBJ oldFont = SelectObject(tileDC_, font_);
-    SetTextCharacterExtra(tileDC_, 0); // 글자 간격은 배치 단계에서 더한다
+    // 글자 간격은 배치 단계에서 더하지만, 대체 글꼴(Consolas 의 한글 등)은 GDI 가 글자 간격에 따라
+    // 글리프 자체를 다르게 그리므로 줄 전체를 그릴 때와 같은 값을 걸고 그린다
+    SetTextCharacterExtra(tileDC_, extra);
     PrepareTextDc(tileDC_);
-    INT adv = 0;
-    GetCharWidth32W(tileDC_, c, c, &adv);
-    g.advance = adv;
 
     const size_t n = static_cast<size_t>(tileW_) * tileH_;
     std::vector<uint8_t> o(n), t(n);
@@ -304,18 +333,27 @@ bool OverlayRenderer::Render(const Config& cfg, const std::wstring& line1, const
         std::fill_n(textMask_.data() + static_cast<size_t>(y) * surfW_, W, uint8_t{0});
         std::fill_n(outlineMask_.data() + static_cast<size_t>(y) * surfW_, W, uint8_t{0});
     }
-    bool ascii = true;
+    // 제어 문자·서로게이트 쌍(이모지 등)이 없으면 문자 단위 캐시로 그린다
+    bool cacheable = true;
     for (int i = 0; i < lineCount; ++i)
         for (wchar_t ch : *lines[i])
-            if (ch < 32 || ch >= 127) ascii = false;
+            if (ch < 32 || ch == 127 || (ch >= 0xD800 && ch <= 0xDFFF)) cacheable = false;
 
-    if (glyphCacheEnabled_ && ascii) {
+    if (glyphCacheEnabled_ && cacheable) {
         // 빠른 경로: 문자별로 캐시된 마스크를 제자리에 겹쳐 놓는다
-        EnsureGlyphCache(cfg, ol);
+        EnsureGlyphCache(cfg, ol, extra);
         for (int i = 0; i < lineCount; ++i) {
+            // 문자 위치는 GDI 가 잰 누적 폭을 그대로 쓴다 (대체 글꼴·글자 간격이 섞여도 TextOut 과 같은 배치)
+            const std::wstring& line = *lines[i];
+            const int len = static_cast<int>(line.size());
+            dx_.resize(line.size());
+            SIZE ext{};
+            const bool haveDx = len > 0 && GetTextExtentExPointW(memDC_, line.c_str(), len, 0, nullptr, dx_.data(), &ext);
             int x = lx[i];
-            for (wchar_t ch : *lines[i]) {
-                const Glyph& g = GetGlyph(ch, cfg, ol);
+            for (int k = 0; k < len; ++k) {
+                const wchar_t ch = line[static_cast<size_t>(k)];
+                const Glyph& g = GetGlyph(ch, cfg, ol, extra);
+                if (haveDx) x = lx[i] + (k == 0 ? 0 : dx_[static_cast<size_t>(k) - 1]);
                 const int gx = x + g.x0, gy = ly[i] + g.y0;
                 for (int r = 0; r < g.h; ++r) {
                     const int dy = gy + r;

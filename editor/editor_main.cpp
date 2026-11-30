@@ -81,6 +81,8 @@ const CheckBox kChecks[] = {
     {IDC_SHOW_MS, &Config::showFrametime},
     {IDC_SHOW_LOW1, &Config::showLow1},
     {IDC_SHOW_LOW01, &Config::showLow01},
+    {IDC_SHOW_TECH, &Config::showTech},
+    {IDC_SHOW_BASE, &Config::showBaseFps},
 };
 
 struct State {
@@ -91,6 +93,7 @@ struct State {
     bool live = true;
     bool populating = false;
     int previewBg = 0;
+    bool previewFg = false; // 미리보기 전용: 프레임 생성 게임 예시 값 (저장 안 함)
     HWND dlg = nullptr;
     HWND mainWnd = nullptr; // 실행 중인 트레이 앱
     OverlayRenderer renderer;
@@ -293,18 +296,33 @@ void DrawPreview(const DRAWITEMSTRUCT* dis) {
     DrawBackground(mem, w, h, g->previewBg, dpi);
 
     // 예시 값으로 실제와 같은 줄을 만든다
-    MetricsSnapshot s;
-    s.hasData = true;
-    s.fps = 144;
-    s.avgMs = 6.9;
-    s.low1Valid = true;
-    s.low1 = 118;
-    s.low01Valid = true;
-    s.low01 = 94;
+    auto snapshot = [](int fps, double ms, int low1, int low01) {
+        MetricsSnapshot s;
+        s.hasData = true;
+        s.fps = fps;
+        s.avgMs = ms;
+        s.low1Valid = s.low01Valid = true;
+        s.low1 = low1;
+        s.low01 = low01;
+        return s;
+    };
+    OverlayStats st;
+    st.idle = false;
+    if (g->previewFg) {
+        // DLSS 4 다중 프레임 생성 ×4: 화면 240 FPS, 게임이 실제로 그린 프레임 60 FPS
+        st.shown = snapshot(240, 4.2, 214, 190);
+        st.base = snapshot(60, 16.7, 52, 48);
+        st.fg = FrameGenState{true, 4};
+        st.tech = TechLabel(Tech::Dlss | Tech::DlssFG, 0, st.fg);
+    } else {
+        st.shown = snapshot(144, 6.9, 118, 94);
+        st.tech = TechLabel(Tech::Dlss, 0, st.fg);
+    }
     std::wstring l1, l2;
     Config c = g->cfg;
     c.Clamp();
-    FormatOverlayLines(c, s, false, &l1, &l2);
+    if (!c.showTech) st.tech.clear();
+    FormatOverlayLines(c, st, &l1, &l2);
     if (g->renderer.Render(c, l1, l2, dpi)) {
         const int m = MulDiv(c.marginPx, static_cast<int>(dpi), 96);
         const int W = g->renderer.Width(), H = g->renderer.Height();
@@ -314,7 +332,8 @@ void DrawPreview(const DRAWITEMSTRUCT* dis) {
         BLENDFUNCTION bf{AC_SRC_OVER, 0, 255, AC_SRC_ALPHA};
         GdiAlphaBlend(mem, x, y, W, H, g->renderer.Dc(), 0, 0, W, H, bf);
         wchar_t info[160];
-        swprintf_s(info, L"오버레이 크기 %d × %d px (실제 크기, 예시 값 144 FPS)", W, H);
+        swprintf_s(info, L"오버레이 크기 %d × %d px (실제 크기, 예시 %s)", W, H,
+                   g->previewFg ? L"DLSS FG ×4" : L"144 FPS, DLSS");
         SetDlgItemTextW(g->dlg, IDC_SIZEINFO, info);
     }
     BitBlt(dis->hDC, rc.left, rc.top, w, h, mem, 0, 0, SRCCOPY);
@@ -463,6 +482,10 @@ void OnCommand(HWND dlg, int id, int code, HWND ctrl) {
         }
     }
     switch (id) {
+    case IDC_PREVIEW_FG:
+        g->previewFg = IsDlgButtonChecked(dlg, id) == BST_CHECKED;
+        InvalidateRect(GetDlgItem(dlg, IDC_PREVIEW), nullptr, FALSE);
+        break;
     case IDC_LIVE:
         g->live = IsDlgButtonChecked(dlg, id) == BST_CHECKED;
         if (g->live && !(g->cfg == g->saved)) Save();

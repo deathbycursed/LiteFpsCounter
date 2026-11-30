@@ -34,6 +34,8 @@ struct EventIdMap {
 
 struct ResolvedProviders {
     ProviderPlan dxgi, d3d9, dxgk, dwm;
+    // 보조 Provider: 프로세스 DLL 로드(업스케일러 감지) / NVIDIA Reflex PCL 마커 / Intel-PresentMon 프레임 종류
+    ProviderPlan kproc, pcl, ipm;
     EventIdMap ids;
 };
 
@@ -72,10 +74,18 @@ public:
     // 필터로 다시 켜고(다른 프로세스 이벤트 원천 차단), 꺼져 있던 DxgKrnl/DWM 을 다시 켠다.
     // Provider 측 PID 필터가 적용되면 true.
     bool ConfigureTarget(const uint32_t* pids, size_t count);
+    // 메인 스레드: 프레임 생성 감지용 Provider 구독 (대상 PID 필터는 ConfigureTarget 값 사용).
+    // ipm = Intel-PresentMon 프레임 종류·AppPresent, pcl = NVIDIA Reflex PCL 마커 (이벤트가 많아 필요할 때만)
+    void SetFrameGenProviders(bool ipm, bool pcl);
     // 메인 스레드: 소스 잠금 후 불필요한 Provider 끄기 (Tier 0 → DxgKrnl·DWM 끔, Tier 1 → DWM 끔)
     void TrimProviders(int lockedTier);
-    // 메인 스레드: 측정 일시정지 (모든 Provider 끔)
+    // 메인 스레드: 측정 일시정지 (프로세스 DLL 감시를 뺀 모든 Provider 끔)
     void DisableAll();
+
+    // 메인 스레드: 정렬된 PID 집합이 불러온 업스케일·프레임 생성 DLL → Tech:: 플래그
+    uint32_t TechForPids(const uint32_t* sortedPids, size_t count) const;
+    // 메인 스레드: DLL 감시를 켠 뒤에 시작한 프로세스인가 (= 불러온 DLL 을 빠짐없이 봤다). 핸들을 열지 않는다
+    bool StartedAfterImageWatch(uint32_t pid) const;
     int EnabledCount() const;
     // 메인 스레드: Dwm-Core 폴백 이벤트 수용 여부
     void SetAcceptDwm(bool accept) { acceptDwm_.store(accept, std::memory_order_relaxed); }
@@ -90,6 +100,8 @@ public:
         uint64_t dropped = 0;     // 링 버퍼 포화로 버린 이벤트
         uint64_t dwmDuplicates = 0; // 같은 VBlank 대상 DWM 재스케줄 (중복 제거됨)
         uint64_t dwmOtherOutput = 0; // 대상이 아닌 모니터의 DWM 합성 (제외됨)
+        uint64_t markers = 0;     // 생성 전 프레임 마커 (Reflex PCL / Intel AppPresent)
+        uint64_t frameTypes = 0;  // Intel-PresentMon 프레임 종류 이벤트
         ULONG etwEventsLost = 0;  // 세션 레벨 손실
         ULONG etwBuffersLost = 0;
     };
@@ -106,16 +118,26 @@ private:
     static DWORD WINAPI ConsumerThreadMain(LPVOID param);
     void HandleEvent(const EVENT_RECORD* rec) noexcept;
     bool PidMatches(uint32_t pid) const noexcept;
-    enum ProviderIndex { kDxgi = 0, kD3d9, kDxgk, kDwm, kProviderCount };
+    enum ProviderIndex { kDxgi = 0, kD3d9, kDxgk, kDwm, kKproc, kPcl, kIpm, kProviderCount };
     const ProviderPlan& Plan(int i) const;
     bool EnableProvider(const ProviderPlan& plan, const uint32_t* pids, size_t pidCount, bool log);
     void DisableProvider(int i);
-    void Push(uint64_t qpc, uint32_t pid, FrameKind kind) noexcept;
+    void EnableForTarget(int i); // 대상 PID 필터(있으면)를 걸어 다시 켠다
+    void Push(uint64_t qpc, uint32_t pid, FrameKind kind, uint8_t frameType = 0, uint8_t origin = 0) noexcept;
+    void HandleKernelProcess(const EVENT_RECORD* rec) noexcept;
+    void HandlePcl(const EVENT_RECORD* rec) noexcept;
+    void TechUpdate(uint32_t pid, uint32_t bit, bool set) noexcept;
+    void TechClear(uint32_t pid) noexcept;
 
     // DXGI / D3D9 Present Start-Stop 짝 맞춤 (스레드 ID 기준, 고정 크기·무할당)
     struct PendingPresent {
         uint32_t tid;
+        uint8_t frameType; // Intel-PresentMon 이 Present 직전에 알려 준 프레임 종류
         uint64_t qpc;
+    };
+    struct PendingFrameType {
+        uint32_t tid;
+        uint8_t type;
     };
     static constexpr size_t kPendingSlots = 64;
     static size_t PendingSlot(uint32_t tid) noexcept { return (tid >> 2) & (kPendingSlots - 1); }
@@ -124,6 +146,10 @@ private:
     std::wstring enableLog_;
     bool enabled_[kProviderCount] = {};
     bool lastPidFiltered_ = false;
+    // ConfigureTarget 으로 받은 Provider 측 PID 필터 (0개 = 필터 없음)
+    uint32_t filterPids_[MAX_EVENT_FILTER_PID_COUNT] = {};
+    size_t filterPidCount_ = 0;
+    bool wantIpm_ = false, wantPcl_ = false;
     TRACEHANDLE session_ = 0;
     TRACEHANDLE consumer_ = INVALID_PROCESSTRACE_HANDLE;
     HANDLE thread_ = nullptr;
@@ -132,7 +158,21 @@ private:
     // --- Consumer 스레드 전용 상태 ---
     PendingPresent dxgiPending_[kPendingSlots]{};
     PendingPresent d3d9Pending_[kPendingSlots]{};
+    PendingFrameType frameTypePending_[kPendingSlots]{};
+    uint32_t pclLastPid_ = 0;
+    uint64_t pclLastFrameId_ = 0;
     DwmStreamFilter dwmFilter_;
+
+    // 프로세스별 불러온 DLL 비트 (Consumer 만 쓰고 메인이 읽음). (pid << 32) | dllMask, 0 = 빈 슬롯.
+    // 해당 DLL 을 불러온 프로세스(게임)만 들어오므로 작게 둔다.
+    static constexpr size_t kTechSlots = 32;
+    std::atomic<uint64_t> techSlots_[kTechSlots]{};
+    // DLL 감시 시작 후 실행된 프로세스 PID (최근 512개, Consumer 가 순환 기록)
+    static constexpr size_t kStartedSlots = 512;
+    std::atomic<uint32_t> started_[kStartedSlots]{};
+    size_t startedNext_ = 0;
+    std::atomic<uint64_t> markers_{0};
+    std::atomic<uint64_t> frameTypes_{0};
 
     // --- 공유 상태 ---
     static constexpr size_t kPidSlots = 256; // open addressing (0 = 빈 슬롯)

@@ -2,6 +2,7 @@
 #include "config.h"
 #include "dwm_stream_filter.h"
 #include "etw_collector.h"
+#include "framegen.h"
 #include "hotkey.h"
 #include "metrics.h"
 #include "overlay_render.h"
@@ -146,6 +147,12 @@ static void TestSelector() {
         CHECK(s.Evaluate(b.data(), b.size(), now, kFreq, false, 0));
         CHECK(s.Kind() == FrameKind::Dxgi && s.Pid() == 100);
         CHECK(s.EverLockedApp());
+        // 생성 전 프레임 마커는 표시 소스가 될 수 없다
+        SourceSelector m;
+        m.Reset(100);
+        std::vector<FrameEvent> mk;
+        for (int i = 0; i < 20; ++i) mk.push_back(Ev(Ms(i * 16.0), 100, FrameKind::AppMarker));
+        CHECK(!m.Evaluate(mk.data(), mk.size(), now, kFreq, false, 0) && !m.Locked());
         CHECK(!s.Evaluate(b.data(), b.size(), now, kFreq, true, now)); // 변화 없음
     }
     {
@@ -280,17 +287,41 @@ static void TestRendererEquivalence() {
     shadow.fontName = L"Segoe UI";
     shadow.fontWeight = 400;
     cases.push_back({"shadow Segoe UI 120dpi", shadow, false, 120});
+    // 프레임 생성 표시: 한글("생성 전") + "×" (Consolas 에 없는 한글은 대체 글꼴로 그려진다)
+    const size_t fgFrom = cases.size();
+    cases.push_back({"FG 2-line Consolas 96dpi", d, true, 96});
+    cases.push_back({"FG 2-line Consolas 144dpi", d, true, 144});
+    Config fgOne = one;
+    cases.push_back({"FG 1-line spacing right 120dpi", fgOne, true, 120});
+    cases.push_back({"FG compact 96dpi", base, false, 96});
+    Config malgun = thick;
+    malgun.fontName = L"맑은 고딕";
+    cases.push_back({"FG 2-line Malgun outline 144dpi", malgun, true, 144});
 
-    MetricsSnapshot s;
-    s.hasData = true;
-    s.fps = 144;
-    s.avgMs = 6.9;
-    s.low1Valid = s.low01Valid = true;
-    s.low1 = 118;
-    s.low01 = 94;
-    for (const Case& c : cases) {
+    auto snap = [](int fps, double ms, int l1, int l01) {
+        MetricsSnapshot s;
+        s.hasData = true;
+        s.fps = fps;
+        s.avgMs = ms;
+        s.low1Valid = s.low01Valid = true;
+        s.low1 = l1;
+        s.low01 = l01;
+        return s;
+    };
+    for (size_t ci = 0; ci < cases.size(); ++ci) {
+        const Case& c = cases[ci];
+        OverlayStats st;
+        st.idle = false;
+        if (ci >= fgFrom) {
+            st.shown = snap(240, 4.2, 214, 190);
+            st.base = snap(60, 16.7, 52, 48);
+            st.fg = FrameGenState{true, 4};
+            st.tech = TechLabel(Tech::Dlss | Tech::DlssFG, 0, st.fg);
+        } else {
+            st.shown = snap(144, 6.9, 118, 94);
+        }
         std::wstring l1, l2;
-        FormatOverlayLines(c.cfg, s, false, &l1, &l2);
+        FormatOverlayLines(c.cfg, st, &l1, &l2);
         OverlayRenderer fast, ref;
         ref.SetGlyphCacheEnabled(false);
         CHECK(fast.Render(c.cfg, l1, l2, c.dpi));
@@ -357,6 +388,8 @@ static void TestConfig() {
     c.lineSpacingPx = -3;
     c.letterSpacingPx = 2;
     c.itemSpacing = 4;
+    c.showTech = false;
+    c.showBaseFps = false;
     CHECK(ConfigNeedsRewrite(path)); // 파일 없음
     CHECK(SaveConfig(path, c));
     CHECK(!ConfigNeedsRewrite(path)); // 설명 주석이 달린 형식
@@ -375,7 +408,12 @@ static void TestConfig() {
     CHECK(r.fontWeight == 900 && r.outlineSize == 3);
     CHECK(r.outlineColor == RGB(0x10, 0x20, 0x30) && r.bgColor == RGB(0x40, 0x50, 0x60));
     CHECK(r.paddingPx == 0 && r.lineSpacingPx == -3 && r.letterSpacingPx == 2 && r.itemSpacing == 4);
+    CHECK(!r.showTech && !r.showBaseFps);
     CHECK(r == c); // 모든 항목 왕복 일치
+    // 예전 버전이 쓴 파일(설명 주석은 있지만 새 항목이 없음) → 다시 써서 새 항목 설명을 채운다
+    WritePrivateProfileStringW(L"Display", L"ShowBaseFps", nullptr, path);
+    CHECK(ConfigNeedsRewrite(path));
+    CHECK(LoadConfig(path).showBaseFps); // 없으면 기본값(켜짐)
     DeleteFileW(path);
 
     // 예전 형식(FontBold, 주석 없음) 호환
@@ -415,11 +453,167 @@ static void TestProviderResolution() {
     // 실행 시 쓰는 내장 값이 이 PC 의 실제 매니페스트와 일치해야 한다
     const ResolvedProviders b = BuiltinProviders();
     CHECK(std::memcmp(&b.ids, &rp.ids, sizeof(EventIdMap)) == 0);
-    for (auto [x, y] : {std::pair{&b.dxgi, &rp.dxgi}, {&b.d3d9, &rp.d3d9}, {&b.dxgk, &rp.dxgk}, {&b.dwm, &rp.dwm}}) {
+    for (auto [x, y] : {std::pair{&b.dxgi, &rp.dxgi}, {&b.d3d9, &rp.d3d9}, {&b.dxgk, &rp.dxgk}, {&b.dwm, &rp.dwm},
+                        {&b.kproc, &rp.kproc}, {&b.pcl, &rp.pcl}, {&b.ipm, &rp.ipm}}) {
         CHECK(x->anyKeyword == y->anyKeyword);
         CHECK(x->level == y->level);
         CHECK(x->eventIds == y->eventIds);
     }
+}
+
+// TraceLogging 메타데이터 만들기 (테스트용)
+struct TlBuilder {
+    std::vector<uint8_t> meta{0, 0, 0}; // Size(2) + 태그 1바이트(0 = 끝)
+    std::vector<uint8_t> payload;
+    void Name(const char* s) { meta.insert(meta.end(), s, s + std::strlen(s) + 1); }
+    void Field(const char* name, uint8_t inType, int outType = -1) {
+        Name(name);
+        meta.push_back(static_cast<uint8_t>(inType | (outType >= 0 ? 0x80 : 0)));
+        if (outType >= 0) meta.push_back(static_cast<uint8_t>(outType));
+    }
+    template <typename T>
+    void Value(T v) {
+        const auto* p = reinterpret_cast<const uint8_t*>(&v);
+        payload.insert(payload.end(), p, p + sizeof(T));
+    }
+    void Done() {
+        const uint16_t n = static_cast<uint16_t>(meta.size());
+        std::memcpy(meta.data(), &n, 2);
+    }
+};
+
+static void TestFrameGen() {
+    std::printf("[frame generation / upscaler detection]\n");
+
+    // DLL 이름 → 기술 (경로·대소문자 무관, 정확히 같은 파일 이름만)
+    const wchar_t ron[] = L"\\Device\\HarddiskVolume3\\SteamLibrary\\ReadyOrNot\\Binaries\\Win64\\nvngx_dlssg.dll";
+    CHECK(TechFromDllMask(KnownDllBit(ron, std::size(ron))) == Tech::DlssFG);
+    const wchar_t upper[] = L"C:\\Games\\X\\NVNGX_DLSS.DLL";
+    CHECK(TechFromDllMask(KnownDllBit(upper, std::size(upper))) == Tech::Dlss);
+    const wchar_t xess[] = L"D:\\g\\libxess.dll";
+    CHECK(TechFromDllMask(KnownDllBit(xess, std::size(xess))) == Tech::Xess);
+    const wchar_t no1[] = L"C:\\Windows\\System32\\kernel32.dll";
+    const wchar_t no2[] = L"C:\\x\\my_nvngx_dlss.dll";
+    CHECK(KnownDllBit(no1, std::size(no1)) == 0 && KnownDllBit(no2, std::size(no2)) == 0);
+    CHECK(KnownDllBit(ron, 10) == 0); // 잘린 경로
+    uint32_t mask = KnownDllBit(ron, std::size(ron)) | KnownDllBit(upper, std::size(upper));
+    CHECK(TechFromDllMask(mask) == (Tech::Dlss | Tech::DlssFG));
+
+    // NVIDIA PCL 지연 마커 (TraceLogging): Marker=PRESENT_START, FrameID
+    {
+        TlBuilder t;
+        t.Name("PCLStatsEvent");
+        t.Field("Marker", 8);  // UINT32
+        t.Field("FrameID", 10); // UINT64
+        t.Done();
+        t.Value<uint32_t>(4);
+        t.Value<uint64_t>(123456789);
+        PclMarker m;
+        CHECK(ParsePclMarker(t.meta.data(), t.meta.size(), t.payload.data(), t.payload.size(), &m));
+        CHECK(m.marker == kPclPresentStart && m.hasFrameId && m.frameId == 123456789);
+    }
+    {
+        // 앞에 문자열 필드와 OutType 이 붙은 필드가 있어도 위치를 바로 계산한다
+        TlBuilder t;
+        t.Name("PCLStatsEventV2");
+        t.Field("Note", 2);      // ANSISTRING
+        t.Field("Count", 6, 0); // UINT16 + OutType
+        t.Field("Marker", 8, 0x00);
+        t.Field("FrameID", 10);
+        t.Done();
+        t.payload.insert(t.payload.end(), {'a', 'b', 'c', 0});
+        t.Value<uint16_t>(7);
+        t.Value<uint32_t>(5);
+        t.Value<uint64_t>(42);
+        PclMarker m;
+        CHECK(ParsePclMarker(t.meta.data(), t.meta.size(), t.payload.data(), t.payload.size(), &m));
+        CHECK(m.marker == 5 && m.frameId == 42);
+    }
+    {
+        TlBuilder t;
+        t.Name("PCLStatsInit"); // 마커 이벤트 아님
+        t.Done();
+        PclMarker m;
+        CHECK(!ParsePclMarker(t.meta.data(), t.meta.size(), nullptr, 0, &m));
+        TlBuilder u;
+        u.Name("PCLStatsEvent");
+        u.Field("Marker", 8);
+        u.Done();
+        u.Value<uint16_t>(4); // 페이로드가 짧다
+        CHECK(!ParsePclMarker(u.meta.data(), u.meta.size(), u.payload.data(), u.payload.size(), &m));
+        CHECK(!ParsePclMarker(u.meta.data(), 3, u.payload.data(), u.payload.size(), &m)); // 잘린 메타데이터
+    }
+
+    // 배율 판정 (켜짐 1.6배 / 꺼짐 1.3배, 경계 근처 유지)
+    FrameGenState fg = EvaluateFrameGen(240, 60, {});
+    CHECK(fg.active && fg.multiplier == 4);
+    CHECK(!EvaluateFrameGen(100, 98, {}).active);
+    CHECK(!EvaluateFrameGen(150, 100, {}).active);
+    CHECK(EvaluateFrameGen(150, 100, {true, 2}) == (FrameGenState{true, 2}));
+    CHECK(!EvaluateFrameGen(125, 100, {true, 2}).active);
+    CHECK(EvaluateFrameGen(240, 100, {true, 2}).multiplier == 2); // 2.4 → 직전 ×2 유지
+    CHECK(EvaluateFrameGen(290, 100, {true, 2}).multiplier == 3);
+    CHECK(EvaluateFrameGen(1000, 50, {}).multiplier == 8);       // 상한
+    CHECK(!EvaluateFrameGen(0, 60, {}).active && !EvaluateFrameGen(240, 0, {}).active);
+
+    // 기술 이름
+    CHECK(TechLabel(Tech::Dlss, 0, {}) == L"DLSS");
+    CHECK(TechLabel(Tech::Dlss | Tech::DlssFG, 0, {}) == L"DLSS"); // 프레임 생성 DLL 만 불러오고 안 쓰는 중
+    CHECK(TechLabel(Tech::Dlss | Tech::DlssFG, 0, {true, 4}) == L"DLSS FG \x00D7" L"4");
+    CHECK(TechLabel(Tech::Dlss, FrameTypeTag::AmdFsrFG, {true, 2}) == L"DLSS + FSR FG \x00D7" L"2");
+    CHECK(TechLabel(Tech::Xess | Tech::XessFG, FrameTypeTag::IntelXeFG, {true, 2}) == L"XeSS FG \x00D7" L"2");
+    CHECK(TechLabel(0, FrameTypeTag::AmdAfmf, {true, 2}) == L"AFMF \x00D7" L"2");
+    CHECK(TechLabel(0, 0, {true, 3}) == L"FG \x00D7" L"3");
+    CHECK(TechLabel(Tech::Dlss | Tech::Xess, 0, {}) == L"DLSS/XeSS");
+    CHECK(TechLabel(0, 0, {}).empty());
+
+    // 표시 형식: 예시 1 (컴팩트) / 예시 2 (상세 2줄)
+    OverlayStats st;
+    st.idle = false;
+    st.shown.hasData = true;
+    st.shown.fps = 240;
+    st.shown.avgMs = 4.2;
+    st.shown.low1Valid = st.shown.low01Valid = true;
+    st.shown.low1 = 214;
+    st.shown.low01 = 190;
+    st.base = st.shown;
+    st.base.fps = 60;
+    st.base.avgMs = 16.7;
+    st.base.low1 = 52;
+    st.base.low01 = 48;
+    st.fg = FrameGenState{true, 4};
+    st.tech = TechLabel(Tech::Dlss | Tech::DlssFG, 0, st.fg);
+    Config c;
+    std::wstring l1, l2;
+    FormatOverlayLines(c, st, &l1, &l2);
+    CHECK(l1 == L"240 / 60" && l2.empty());
+    c.compact = false;
+    FormatOverlayLines(c, st, &l1, &l2);
+    CHECK(l1 == L"240 FPS ( 4.2 ms)  DLSS FG \x00D7" L"4");
+    CHECK(l2 == L"생성 전 60 FPS | 1%  52 | 0.1%  48"); // Low 는 생성 전 프레임 기준
+    c.detailLines = 1;
+    c.itemSpacing = 2;
+    FormatOverlayLines(c, st, &l1, &l2);
+    CHECK(l1 == L"240 FPS   4.2 ms  DLSS FG \x00D7" L"4  생성 전 60  1%  52  0.1%  48");
+    // 생성 전 FPS 끄기 → 기존 표시 (Low 도 화면 프레임 기준), 기술 이름은 유지
+    c.detailLines = 2;
+    c.showBaseFps = false;
+    FormatOverlayLines(c, st, &l1, &l2);
+    CHECK(l1 == L"240 FPS ( 4.2 ms)  DLSS FG \x00D7" L"4" && l2 == L"1% 214 | 0.1% 190");
+    c.showTech = false;
+    st.tech.clear();
+    FormatOverlayLines(c, st, &l1, &l2);
+    CHECK(l1 == L"240 FPS ( 4.2 ms)");
+    // 프레임 생성이 아니면 컴팩트는 그대로
+    Config cc;
+    st.fg = {};
+    FormatOverlayLines(cc, st, &l1, &l2);
+    CHECK(l1 == L"240");
+    // 유휴: 생성 전 FPS 숨김
+    st.fg = FrameGenState{true, 4};
+    st.idle = true;
+    FormatOverlayLines(cc, st, &l1, &l2);
+    CHECK(l1 == L" --");
 }
 
 int main() {
@@ -432,6 +626,7 @@ int main() {
     TestRendererEquivalence();
     TestHotkeys();
     TestConfig();
+    TestFrameGen();
     TestProviderResolution();
     std::printf("\n%d passed, %d failed\n", g_passed, g_failed);
     return g_failed == 0 ? 0 : 1;

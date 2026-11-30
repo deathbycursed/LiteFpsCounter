@@ -58,6 +58,7 @@ bool SourceSelector::Evaluate(const FrameEvent* events, size_t count, uint64_t n
     for (size_t k = 0; k < nc; ++k) {
         const Candidate& c = cands[k];
         if (c.count < kMinEventsToLock) continue;
+        if (KindTier(c.kind) > 2) continue; // AppMarker 등 표시 프레임이 아닌 이벤트
         if (c.kind == FrameKind::Dwm && everLockedApp_) continue;
         if (!best || better(c, *best)) best = &c;
     }

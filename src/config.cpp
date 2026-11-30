@@ -138,6 +138,8 @@ Config LoadConfig(const std::wstring& path) {
     c.showFrametime = ReadInt(path, kSecDisplay, L"ShowFrametime", d.showFrametime) != 0;
     c.showLow1 = ReadInt(path, kSecDisplay, L"ShowLow1", d.showLow1) != 0;
     c.showLow01 = ReadInt(path, kSecDisplay, L"ShowLow01", d.showLow01) != 0;
+    c.showTech = ReadInt(path, kSecDisplay, L"ShowTech", d.showTech) != 0;
+    c.showBaseFps = ReadInt(path, kSecDisplay, L"ShowBaseFps", d.showBaseFps) != 0;
 
     c.fontName = ReadStr(path, kSecLook, L"FontName", d.fontName);
     c.fontSizePt = ReadInt(path, kSecLook, L"FontSizePt", d.fontSizePt);
@@ -197,6 +199,10 @@ bool SaveConfig(const std::wstring& path, const Config& c) {
     w.Int(L"ShowFrametime", c.showFrametime);
     w.Int(L"ShowLow1", c.showLow1);
     w.Int(L"ShowLow01", c.showLow01);
+    w.Line(L"; ShowTech: 상세 모드에 업스케일러·프레임 생성 이름 표시 (DLSS / FSR / XeSS, 예: DLSS FG ×4)");
+    w.Int(L"ShowTech", c.showTech);
+    w.Line(L"; ShowBaseFps: 프레임 생성 중일 때 생성 전 FPS 표시 (컴팩트 \"240 / 60\", 상세 \"생성 전 60 FPS\")");
+    w.Int(L"ShowBaseFps", c.showBaseFps);
     w.Line();
     w.Line(L"[Appearance]");
     w.Line(L"; FontName: 글꼴 이름 (예: Consolas, Segoe UI, Arial, 맑은 고딕)");
@@ -270,7 +276,10 @@ bool ConfigNeedsRewrite(const std::wstring& path) {
     ReadFile(h, head, sizeof(head) - sizeof(wchar_t), &read, nullptr);
     CloseHandle(h);
     const wchar_t* text = head[0] == 0xFEFF ? head + 1 : head;
-    return wcsncmp(text, kMarker, wcslen(kMarker)) != 0;
+    if (wcsncmp(text, kMarker, wcslen(kMarker)) != 0) return true;
+    // 새 버전에서 추가된 항목이 없으면 설명과 함께 채워 넣는다
+    wchar_t v[8];
+    return GetPrivateProfileStringW(kSecDisplay, L"ShowBaseFps", L"", v, static_cast<DWORD>(std::size(v)), path.c_str()) == 0;
 }
 
 uint64_t ConfigWriteTime(const std::wstring& path) {

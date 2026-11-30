@@ -1,11 +1,16 @@
 // 검증용 고정 FPS 렌더러: LiteFpsCounter 측정값을 앱 자체 Present 타이밍과 비교한다.
-//   lfc_testapp.exe <d3d11|gl> <fps> <seconds> <결과파일> [stutter]
+//   lfc_testapp.exe <d3d11|gl> <fps> <seconds> <결과파일> [stutter] [fg-pcl:N | fg-ipm:N]
 // stutter: 240 프레임마다 35ms 지연을 넣어 1% / 0.1% Low 를 검증한다.
+// fg-pcl:N: DLSS 프레임 생성 흉내. N 번 Present 중 1번만 "실제 프레임"으로 보고 NVIDIA Reflex PCL
+//           PRESENT_START 마커를 남긴다 (+ 이름만 같은 빈 nvngx_dlssg.dll 을 불러옴).
+// fg-ipm:N: Intel XeFG 흉내. Present 마다 Intel-PresentMon PresentFrameType (실제 1 / 생성 50) 을 남긴다.
 #include <windows.h>
 #include <timeapi.h>
 #include <d3d11.h>
 #include <dxgi1_2.h>
 #include <GL/gl.h>
+#include <evntprov.h>
+#include <TraceLoggingProvider.h>
 
 #include <algorithm>
 #include <cmath>
@@ -19,6 +24,13 @@
 #pragma comment(lib, "dxgi.lib")
 #pragma comment(lib, "opengl32.lib")
 #pragma comment(lib, "winmm.lib")
+
+// NVIDIA PCL(Reflex) 과 같은 GUID 의 TraceLogging Provider
+TRACELOGGING_DEFINE_PROVIDER(g_pcl, "PCLStatsTraceLoggingProvider",
+                             (0x0d216f06, 0x82a6, 0x4d49, 0xbc, 0x4f, 0x8f, 0x38, 0xae, 0x56, 0xef, 0xab));
+// Intel-PresentMon
+static const GUID kIpmGuid = {0xECAA4712, 0x4644, 0x442F, {0xB9, 0x4C, 0xA3, 0x2F, 0x6C, 0xF8, 0xA4, 0x99}};
+static const EVENT_DESCRIPTOR kIpmFrameType = {1, 0, 0, 4, 0, 1, 0x1}; // Id, Version, Channel, Level, Opcode, Task, Keyword
 
 static uint64_t Qpc() {
     LARGE_INTEGER li;
@@ -169,14 +181,28 @@ static void Analyze(const std::vector<uint64_t>& ts, double freq, double* fps1s,
 
 int wmain(int argc, wchar_t** argv) {
     if (argc < 5) {
-        std::printf("usage: lfc_testapp <d3d11|gl> <fps> <seconds> <out> [stutter]\n");
+        std::printf("usage: lfc_testapp <d3d11|gl> <fps> <seconds> <out> [stutter] [fg-pcl:N|fg-ipm:N]\n");
         return 2;
     }
     const std::wstring mode = argv[1];
     const double fps = _wtof(argv[2]);
     const double seconds = _wtof(argv[3]);
     const std::wstring outPath = argv[4];
-    const bool stutter = argc > 5 && wcscmp(argv[5], L"stutter") == 0;
+    bool stutter = false;
+    int fgPcl = 0, fgIpm = 0; // 배율 (0 = 끔)
+    for (int i = 5; i < argc; ++i) {
+        if (wcscmp(argv[i], L"stutter") == 0) stutter = true;
+        else if (wcsncmp(argv[i], L"fg-pcl:", 7) == 0) fgPcl = _wtoi(argv[i] + 7);
+        else if (wcsncmp(argv[i], L"fg-ipm:", 7) == 0) fgIpm = _wtoi(argv[i] + 7);
+    }
+    REGHANDLE ipm = 0;
+    if (fgPcl > 1) TraceLoggingRegister(g_pcl);
+    if (fgIpm > 1) EventRegister(&kIpmGuid, nullptr, nullptr, &ipm);
+    // 빈 nvngx_dlssg.dll 은 시작 3초 뒤에 불러온다 (게임이 플레이 진입 시 프레임 생성 기능을 만드는 것과 같은 시점)
+    wchar_t fgDll[MAX_PATH] = {};
+    bool fgDllLoaded = fgPcl <= 1;
+    GetModuleFileNameW(nullptr, fgDll, MAX_PATH);
+    if (wchar_t* slash = wcsrchr(fgDll, L'\\')) wcscpy_s(slash + 1, MAX_PATH - (slash + 1 - fgDll), L"nvngx_dlssg.dll");
 
     SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     timeBeginPeriod(1);
@@ -188,7 +214,8 @@ int wmain(int argc, wchar_t** argv) {
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     RegisterClassW(&wc);
     wchar_t title[128];
-    swprintf_s(title, L"LFC Test %s %.0f fps%s", mode.c_str(), fps, stutter ? L" (stutter)" : L"");
+    swprintf_s(title, L"LFC Test %s %.0f fps%s%s", mode.c_str(), fps, stutter ? L" (stutter)" : L"",
+               fgPcl > 1 ? L" (fg-pcl)" : fgIpm > 1 ? L" (fg-ipm)" : L"");
     RECT r{0, 0, 640, 360};
     AdjustWindowRect(&r, WS_OVERLAPPEDWINDOW, FALSE);
     HWND hwnd = CreateWindowW(L"LfcTestApp", title, WS_OVERLAPPEDWINDOW | WS_VISIBLE, 200, 200, r.right - r.left,
@@ -234,6 +261,28 @@ int wmain(int argc, wchar_t** argv) {
             }
         }
         presents.push_back(Qpc());
+        if (!fgDllLoaded && presents.back() - start > static_cast<uint64_t>(3.0 * freq)) {
+            fgDllLoaded = true;
+            if (!LoadLibraryW(fgDll)) std::printf("note: nvngx_dlssg.dll (dummy) not loaded\n");
+        }
+        if (fgPcl > 1) {
+            // 실제 프레임마다 Reflex 지연 마커 (SIMULATION_START 0 → RENDERSUBMIT_START 2 → PRESENT_START 4)
+            if (frame % fgPcl == 0) {
+                const uint64_t id = frame / fgPcl;
+                for (uint32_t mk : {0u, 2u, 4u})
+                    TraceLoggingWrite(g_pcl, "PCLStatsEvent", TraceLoggingUInt32(mk, "Marker"),
+                                      TraceLoggingUInt64(id, "FrameID"));
+            }
+        }
+        if (ipm) {
+            // Present 직전, 같은 스레드에서 프레임 종류: 실제 1 (Original) / 생성 50 (Intel XeFG)
+            const uint32_t frameId = static_cast<uint32_t>(frame);
+            const uint8_t type = frame % fgIpm == 0 ? 1 : 50;
+            EVENT_DATA_DESCRIPTOR d[2];
+            EventDataDescCreate(&d[0], &frameId, sizeof(frameId));
+            EventDataDescCreate(&d[1], &type, sizeof(type));
+            EventWrite(ipm, &kIpmFrameType, 2, d);
+        }
         renderer->Frame(static_cast<float>((Qpc() - start) / freq));
         ++frame;
         next += periodTicks;
@@ -253,6 +302,8 @@ int wmain(int argc, wchar_t** argv) {
     }
     renderer.reset();
     DestroyWindow(hwnd);
+    if (fgPcl > 1) TraceLoggingUnregister(g_pcl);
+    if (ipm) EventUnregister(ipm);
     timeEndPeriod(1);
     return 0;
 }

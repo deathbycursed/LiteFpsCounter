@@ -41,6 +41,8 @@ enum MenuId : UINT {
     kMenuShowMs,
     kMenuShowLow1,
     kMenuShowLow01,
+    kMenuShowTech,
+    kMenuShowBase,
     kMenuLayout0 = 40030, // +0..2
     kMenuReset = 40040,
     kMenuSettings,
@@ -473,6 +475,7 @@ LRESULT App::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
 // 포그라운드 대상 추적
 // ---------------------------------------------------------------------------
 void App::OnForeground(HWND hwnd) {
+    ++foregroundEvents_;
     TargetInfo t;
     const ForegroundKind kind =
         opt_.targetPid ? tracker_.EvaluatePid(opt_.targetPid, &t) : tracker_.Evaluate(hwnd, &t);
@@ -516,6 +519,14 @@ void App::SetTarget(const TargetInfo& t) {
     snap_ = MetricsSnapshot{};
     idle_ = true;
 
+    // 프레임 생성 / 업스케일러: 생성 전 집계 버퍼는 프레임 생성 게임에서 다시 필요할 때 할당
+    baseMetrics_.reset();
+    std::vector<FrameEvent>().swap(heldBase_);
+    ResetFrameGen();
+    targetObserved_ = etw_->StartedAfterImageWatch(t.pid);
+    tech_ = etw_->TechForPids(targetPidsSorted_.data(), targetPidsSorted_.size());
+    UpdateFrameGenProviders();
+
     tracker_.WatchTargetWindow(t.windowPid);
     targetMinimized_ = IsIconic(t.hwnd) != FALSE;
     treeRescansLeft_ = 3;
@@ -533,10 +544,10 @@ void App::SetTarget(const TargetInfo& t) {
         GetWindowRect(overlay_.Hwnd(), &orc);
         swprintf_s(line,
                    L"\n>> 대상 변경: %s (PID %u, 창 PID %u, 트리 %zu개 프로세스, Provider PID 필터 %s) overlay=%s "
-                   L"@%ld,%ld %ldx%ld\n",
+                   L"@%ld,%ld %ldx%ld | DLL 감시 %s, 기술=0x%X\n",
                    t.exeName.c_str(), t.pid, t.windowPid, t.pids.size(), pidFiltered ? L"적용" : L"미적용",
                    overlay_.Visible() ? L"표시" : L"숨김", orc.left, orc.top, orc.right - orc.left,
-                   orc.bottom - orc.top);
+                   orc.bottom - orc.top, targetObserved_ ? L"시작부터" : L"도중부터(일부 DLL 모름)", tech_);
         ConsoleWrite(line);
     }
 }
@@ -604,6 +615,7 @@ void App::SetMeasuring(bool on) {
             const TargetInfo t = target_;
             SetTarget(t); // Provider 재구성 + 통계 초기화
         } else {
+            etw_->SetFrameGenProviders(false, false);
             etw_->ConfigureTarget(nullptr, 0);
         }
     }
@@ -625,19 +637,24 @@ void App::OnDrain() {
             const size_t n = etw_->Drain(chunk_.data(), chunk_.size());
             if (n == 0) break;
 
-            // 1) 대상 프로세스 트리 + DWM 이벤트만 남긴다 (이전 대상의 잔여 이벤트 제거)
+            // 1) 대상 프로세스 트리 + DWM 이벤트만 남긴다 (이전 대상의 잔여 이벤트 제거).
+            //    생성 전 프레임 마커(Reflex 등)는 표시 소스 선택과 별개로 따로 모은다.
             size_t m = 0;
             for (size_t i = 0; i < n; ++i) {
                 const FrameEvent& e = chunk_[i];
-                if (e.kind == FrameKind::Dwm ||
-                    std::binary_search(targetPidsSorted_.begin(), targetPidsSorted_.end(), e.pid))
-                    chunk_[m++] = e;
+                const bool inTarget = std::binary_search(targetPidsSorted_.begin(), targetPidsSorted_.end(), e.pid);
+                if (e.kind == FrameKind::AppMarker) {
+                    if (inTarget) OnBaseMarker(e, now);
+                    continue;
+                }
+                if (e.kind == FrameKind::Dwm || inTarget) chunk_[m++] = e;
             }
 
             // 2) Primary 소스 선택
             if (selector_.Evaluate(chunk_.data(), m, now, freq, metrics_->HasLastFrame(), metrics_->LastFrameQpc())) {
                 metrics_->Reset();
                 heldCount_ = 0;
+                ResetFrameGen();
                 etw_->SetAcceptDwm(!selector_.EverLockedApp());
                 etw_->SetAcceptKernel(selector_.Tier() >= 1); // DXGI/D3D9 로 잠기면 커널 이벤트 불필요
                 etw_->TrimProviders(selector_.Tier());          // 불필요한 Provider 는 아예 끈다
@@ -652,6 +669,7 @@ void App::OnDrain() {
             // 3) 잠긴 소스 이벤트만 재정렬 버퍼로 (ETW 실시간 전달은 CPU 버퍼 단위라 시간순이 보장되지 않음)
             for (size_t j = 0; j < m; ++j) {
                 if (!selector_.Matches(chunk_[j])) continue;
+                OnShownFrame(chunk_[j], now); // 실제/생성 프레임 꼬리표가 있으면 생성 전 집계에도 반영
                 if (heldCount_ < held_.size()) held_[heldCount_++] = chunk_[j];
             }
         }
@@ -691,6 +709,13 @@ void App::OnDrain() {
                             static_cast<double>(now - metrics_->LastFrameQpc()) <= kIdleSec * static_cast<double>(freq);
         idle_ = !snap_.hasData || !recent;
 
+        // 7) 업스케일러·프레임 생성: 불러온 DLL, 생성 전 FPS, 배율
+        tech_ = etw_->TechForPids(targetPidsSorted_.data(), targetPidsSorted_.size());
+        // 게임 창이 먼저 뜨고 ProcessStart 이벤트는 다음 Flush 에 도착하므로, 확인될 때까지 매 주기 다시 본다
+        if (!targetObserved_) targetObserved_ = etw_->StartedAfterImageWatch(target_.pid);
+        UpdateFrameGen(now, freq);
+        UpdateFrameGenProviders(); // DLSS 프레임 생성 DLL 을 나중에 불러오면 그때 Reflex 마커 구독
+
         UpdateOverlayText();
         UpdateOverlayVisibility();
         if (overlay_.Visible()) overlay_.UpdatePlacement(target_.hwnd); // 프로그램적 창 이동/해상도 변경 대응
@@ -704,8 +729,116 @@ void App::ResetStats() {
     heldCount_ = 0;
     snap_ = MetricsSnapshot{};
     idle_ = true;
+    ResetFrameGen();
     UpdateOverlayText();
     UpdateOverlayVisibility();
+}
+
+// ---------------------------------------------------------------------------
+// 프레임 생성 전 FPS / 배율
+//   꼬리표(Intel-PresentMon PresentFrameType): Present 마다 실제/생성 구분 → 실제 프레임만 센다 (가장 정확)
+//   마커(NVIDIA Reflex PCL PRESENT_START, Intel AppPresentStart): 게임이 실제 프레임마다 남김 (DLSS FG)
+// ---------------------------------------------------------------------------
+void App::ResetBaseStream() {
+    if (baseMetrics_) baseMetrics_->Reset();
+    heldBaseCount_ = 0;
+    baseSnap_ = MetricsSnapshot{};
+}
+
+void App::ResetFrameGen() {
+    baseSource_ = BaseSource::None;
+    markerOrigin_ = 0;
+    fgTag_ = 0;
+    lastTagQpc_ = lastMarkerQpc_ = 0;
+    fg_ = FrameGenState{};
+    ResetBaseStream();
+}
+
+void App::PushBase(const FrameEvent& e) {
+    if (!baseMetrics_) {
+        baseMetrics_ = std::make_unique<MetricsEngine>(QpcFrequency()); // 40 KB, 프레임 생성 게임에서만
+        heldBase_.resize(1024);
+    }
+    if (heldBaseCount_ < heldBase_.size()) heldBase_[heldBaseCount_++] = e;
+}
+
+void App::OnShownFrame(const FrameEvent& e, uint64_t now) {
+    if (e.frameType == FrameTypeTag::None) {
+        if (baseSource_ == BaseSource::FrameType) PushBase(e); // 꼬리표 없는 Present = 실제 프레임
+        return;
+    }
+    lastTagQpc_ = now;
+    const bool generated = FrameTypeTag::IsGenerated(e.frameType);
+    if (generated) fgTag_ = e.frameType;
+    if (baseSource_ != BaseSource::FrameType) {
+        baseSource_ = BaseSource::FrameType; // 꼬리표가 마커보다 정확하므로 바로 갈아탄다
+        markerOrigin_ = 0;
+        ResetBaseStream();
+    }
+    if (!generated) PushBase(e);
+}
+
+void App::OnBaseMarker(const FrameEvent& e, uint64_t now) {
+    if (selector_.Locked() && e.pid != selector_.Pid()) return; // 화면 프레임을 내는 프로세스의 마커만
+    if (baseSource_ == BaseSource::FrameType) return;           // 꼬리표가 있으면 그쪽을 쓴다
+    if (e.origin != markerOrigin_) {
+        // 출처가 둘이면(Reflex + Intel AppPresent) 한쪽만 센다. Reflex 우선
+        if (markerOrigin_ == MarkerOrigin::ReflexPcl) return;
+        if (markerOrigin_ != 0 && e.origin != MarkerOrigin::ReflexPcl) return;
+        markerOrigin_ = e.origin;
+        ResetBaseStream();
+    }
+    lastMarkerQpc_ = now;
+    baseSource_ = BaseSource::Marker;
+    PushBase(e);
+}
+
+void App::UpdateFrameGen(uint64_t now, uint64_t freq) {
+    // 꼬리표·마커가 2초 이상 끊기면 (프레임 생성 끔, 메뉴 등) 생성 전 집계를 내려놓는다
+    const uint64_t expire = 2 * freq;
+    if (baseSource_ == BaseSource::FrameType && now - lastTagQpc_ > expire) {
+        baseSource_ = BaseSource::None;
+        fgTag_ = 0;
+        ResetBaseStream();
+    } else if (baseSource_ == BaseSource::Marker && now - lastMarkerQpc_ > expire) {
+        baseSource_ = BaseSource::None;
+        markerOrigin_ = 0;
+        ResetBaseStream();
+    }
+
+    if (baseMetrics_ && heldBaseCount_ > 0) {
+        std::sort(heldBase_.begin(), heldBase_.begin() + static_cast<ptrdiff_t>(heldBaseCount_),
+                  [](const FrameEvent& a, const FrameEvent& b) { return a.qpc < b.qpc; });
+        const bool overflow = heldBaseCount_ >= heldBase_.size() / 2;
+        size_t k = 0;
+        for (; k < heldBaseCount_; ++k) {
+            if (!overflow && heldBase_[k].qpc > flushQpc_) break;
+            baseMetrics_->AddFrame(heldBase_[k].qpc);
+        }
+        if (k > 0) {
+            std::copy(heldBase_.begin() + static_cast<ptrdiff_t>(k),
+                      heldBase_.begin() + static_cast<ptrdiff_t>(heldBaseCount_), heldBase_.begin());
+            heldBaseCount_ -= k;
+        }
+    }
+
+    baseSnap_ = baseMetrics_ && baseSource_ != BaseSource::None ? baseMetrics_->Compute() : MetricsSnapshot{};
+    const bool baseRecent = baseMetrics_ && baseMetrics_->HasLastFrame() && now >= baseMetrics_->LastFrameQpc() &&
+                            static_cast<double>(now - baseMetrics_->LastFrameQpc()) <= kIdleSec * static_cast<double>(freq);
+    if (!idle_ && baseRecent && baseSnap_.hasData && snap_.avgMs > 0.0 && baseSnap_.avgMs > 0.0)
+        fg_ = EvaluateFrameGen(1000.0 / snap_.avgMs, 1000.0 / baseSnap_.avgMs, fg_);
+    else
+        fg_ = FrameGenState{};
+}
+
+void App::UpdateFrameGenProviders() {
+    if (!etw_ || !measuring_) return;
+    // 생성 전 FPS·기술 이름을 볼 수 있는 설정일 때만 구독 (컴팩트 모드는 기술 이름을 그리지 않는다)
+    const bool want = target_.valid && (cfg_.showBaseFps || (cfg_.showTech && !cfg_.compact));
+    // Reflex 마커는 프레임마다 여러 개라 이벤트가 많다: DLSS 프레임 생성 DLL 을 불러왔거나,
+    // 게임이 이 앱보다 먼저 실행돼 어떤 DLL 을 불러왔는지 모를 때만 받는다
+    const bool pcl = want && (!targetObserved_ || (tech_ & Tech::DlssFG) != 0);
+    etw_->SetFrameGenProviders(want, pcl);
 }
 
 void App::PrintStatus(uint64_t nowQpc) {
@@ -722,7 +855,7 @@ void App::PrintStatus(uint64_t nowQpc) {
     const std::wstring src = selector_.Locked() ? std::wstring(KindName(selector_.Kind())) : std::wstring(L"(없음)");
     swprintf_s(line,
                L"[%02u:%02u:%02u] %-20.20s src=%-16s | FPS %s  %5.1f ms  1%% %s  0.1%% %s | n=%u low=%u %s| "
-               L"cb=%llu push=%llu drop=%llu dwmdup=%llu dwmother=%llu lost=%lu/%lu ooo=%llu | ov=%s@%ld,%ld ws=%.2fMB\n",
+               L"cb=%llu push=%llu drop=%llu dwmdup=%llu dwmother=%llu lost=%lu/%lu ooo=%llu | ov=%s@%ld,%ld ws=%.2fMB",
                tm.wHour, tm.wMinute, tm.wSecond, target_.valid ? target_.exeName.c_str() : L"-", src.c_str(),
                Pad3(snap_.hasData, snap_.fps).c_str(), snap_.hasData ? snap_.avgMs : 0.0,
                Pad3(snap_.low1Valid, snap_.low1).c_str(), Pad3(snap_.low01Valid, snap_.low01).c_str(),
@@ -730,15 +863,36 @@ void App::PrintStatus(uint64_t nowQpc) {
                st.dwmDuplicates, st.dwmOtherOutput, st.etwEventsLost, st.etwBuffersLost, outOfOrder_,
                overlay_.Visible() ? (IsWindowVisible(overlay_.Hwnd()) ? L"on" : L"ON?") : L"off", orc.left, orc.top,
                pmc.WorkingSetSize / (1024.0 * 1024.0));
-    ConsoleWrite(line);
+    std::wstring out = line;
+    // 프레임 생성: 생성 전 소스(tag = 프레임 종류 꼬리표, pcl = Reflex, ipm = Intel AppPresent)
+    const wchar_t* bsrc = baseSource_ == BaseSource::FrameType ? L"tag"
+                          : baseSource_ == BaseSource::Marker  ? (markerOrigin_ == MarkerOrigin::ReflexPcl ? L"pcl" : L"ipm")
+                                                               : L"-";
+    // 메인 스레드 CPU (직전 줄 이후 사이클, K 단위)와 포그라운드 이벤트 수: 일시적 부하 원인 추적용
+    ULONG64 cyc = 0;
+    QueryThreadCycleTime(GetCurrentThread(), &cyc);
+    const ULONG64 dCyc = cyc - lastStatusCycles_;
+    lastStatusCycles_ = cyc;
+    swprintf_s(line, L" | base=%s %s 1%%=%s fg=%s%d tech='%s' mk=%llu ft=%llu obs=%d prov=%d | ui=%lluK fgev=%u\n",
+               bsrc, Pad3(baseSnap_.hasData, baseSnap_.fps).c_str(), Pad3(baseSnap_.low1Valid, baseSnap_.low1).c_str(),
+               fg_.active ? L"x" : L"-", fg_.active ? fg_.multiplier : 0, TechLabel(tech_, fgTag_, fg_).c_str(),
+               st.markers, st.frameTypes, targetObserved_ ? 1 : 0, etw_->EnabledCount(), dCyc / 1000, foregroundEvents_);
+    out += line;
+    ConsoleWrite(out);
 }
 
 // ---------------------------------------------------------------------------
 // 오버레이 텍스트 / 표시 상태
 // ---------------------------------------------------------------------------
 void App::UpdateOverlayText() {
+    OverlayStats s;
+    s.shown = snap_;
+    s.idle = idle_;
+    s.fg = fg_;
+    s.base = baseSnap_;
+    if (cfg_.showTech) s.tech = TechLabel(tech_, fgTag_, fg_);
     std::wstring l1, l2;
-    FormatOverlayLines(cfg_, snap_, idle_, &l1, &l2); // 설정 편집기 미리보기와 같은 규칙
+    FormatOverlayLines(cfg_, s, &l1, &l2); // 설정 편집기 미리보기와 같은 규칙
     overlay_.SetLines(l1, l2);
 }
 
@@ -765,6 +919,7 @@ void App::ApplyConfig(const Config& c, bool save) {
         SetMeasuring(cfg_.overlayVisible);  // 꺼짐 = 측정도 정지
     }
     if (refreshChanged && wnd_ && measuring_) StartTickTimer();
+    UpdateFrameGenProviders(); // 생성 전 FPS·기술 이름 표시를 끄면 해당 이벤트 구독도 끈다
     if (save) SaveConfigFile();
 }
 
@@ -861,6 +1016,8 @@ void App::OnCommand(UINT id) {
     case kMenuShowMs: c.showFrametime = !c.showFrametime; break;
     case kMenuShowLow1: c.showLow1 = !c.showLow1; break;
     case kMenuShowLow01: c.showLow01 = !c.showLow01; break;
+    case kMenuShowTech: c.showTech = !c.showTech; break;
+    case kMenuShowBase: c.showBaseFps = !c.showBaseFps; break;
     case kMenuReset: ResetStats(); return;
     case kMenuSettings: LaunchEditor(); return;
     case kMenuExit: RequestQuit(); return;
@@ -997,6 +1154,8 @@ void App::ShowTrayMenu() {
     AppendMenuW(items, cfg_.showFrametime ? chk : unchk, kMenuShowMs, L"프레임타임 (ms)");
     AppendMenuW(items, cfg_.showLow1 ? chk : unchk, kMenuShowLow1, L"1% Low");
     AppendMenuW(items, cfg_.showLow01 ? chk : unchk, kMenuShowLow01, L"0.1% Low");
+    AppendMenuW(items, cfg_.showTech ? chk : unchk, kMenuShowTech, L"기술 이름 (DLSS / FSR / XeSS)");
+    AppendMenuW(items, cfg_.showBaseFps ? chk : unchk, kMenuShowBase, L"프레임 생성 전 FPS");
     AppendMenuW(items, MF_SEPARATOR, 0, nullptr);
     AppendMenuW(items, MF_STRING, kMenuLayout0 + 0, withKey(L"컴팩트 (FPS만)", cfg_.hkMode).c_str());
     AppendMenuW(items, MF_STRING, kMenuLayout0 + 1, L"상세 - 1줄");

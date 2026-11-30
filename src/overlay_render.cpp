@@ -8,11 +8,21 @@ namespace lfc {
 
 namespace {
 
+// 자릿수 맞춤용 앞 공백은 숫자 폭 공백(U+2007)으로 바꾼다. 렌더러가 숫자 한 칸 폭으로 배치하므로
+// 가변폭 글꼴(Segoe UI 등)에서도 "99" → "100" 처럼 자릿수가 바뀔 때 글자 위치·상자 폭이 흔들리지 않는다.
+std::wstring FigurePad(std::wstring s) {
+    for (wchar_t& ch : s) {
+        if (ch != L' ') break;
+        ch = kFigureSpace;
+    }
+    return s;
+}
+
 std::wstring Pad3(bool valid, int v) {
     wchar_t b[16];
     if (valid) swprintf_s(b, L"%3d", v);
     else swprintf_s(b, L"%3s", L"--");
-    return b;
+    return FigurePad(b);
 }
 
 std::wstring Join(const std::vector<std::wstring>& parts, const std::wstring& sep) {
@@ -40,7 +50,7 @@ void FormatOverlayLines(const Config& c, const OverlayStats& st, std::wstring* l
     wchar_t msBuf[16];
     if (live) swprintf_s(msBuf, L"%4.1f", s.avgMs);
     else swprintf_s(msBuf, L"%4s", L"--");
-    const std::wstring ms = msBuf;
+    const std::wstring ms = FigurePad(msBuf);
     const std::wstring low1 = Pad3(live && lowSrc.low1Valid, lowSrc.low1);
     const std::wstring low01 = Pad3(live && lowSrc.low01Valid, lowSrc.low01);
 
@@ -279,6 +289,62 @@ const OverlayRenderer::Glyph& OverlayRenderer::GetGlyph(wchar_t c, const Config&
     return g;
 }
 
+void OverlayRenderer::EnsureDigitMetrics() {
+    if (digitGen_ == fontGen_) return;
+    const int oldExtra = SetTextCharacterExtra(memDC_, 0);
+    digitCell_ = 0;
+    for (int d = 0; d < 10; ++d) {
+        const wchar_t ch = static_cast<wchar_t>(L'0' + d);
+        SIZE s{};
+        GetTextExtentPoint32W(memDC_, &ch, 1, &s);
+        digitAdv_[d] = s.cx;
+        digitCell_ = std::max<int>(digitCell_, s.cx);
+    }
+    SetTextCharacterExtra(memDC_, oldExtra);
+    digitGen_ = fontGen_;
+}
+
+int OverlayRenderer::LayoutLine(const std::wstring& line, int extra, std::vector<int>* pos, bool* plain) {
+    const int len = static_cast<int>(line.size());
+    pos->assign(line.size(), 0);
+    *plain = true;
+    if (len == 0) return 0;
+    // GDI 배치(대체 글꼴·글자 간격 포함)를 기준으로 재고, 숫자 칸만 고친다.
+    // kFigureSpace 는 글꼴에 없을 수 있으므로 '0' 으로 재고 숫자 칸 폭으로 맞춘다.
+    meas_ = line;
+    for (wchar_t& ch : meas_)
+        if (ch == kFigureSpace) ch = L'0';
+    dx_.resize(line.size());
+    SIZE ext{};
+    if (!GetTextExtentExPointW(memDC_, meas_.c_str(), len, 0, nullptr, dx_.data(), &ext)) {
+        int x = 0;
+        for (int k = 0; k < len; ++k) {
+            SIZE s{};
+            GetTextExtentPoint32W(memDC_, &meas_[static_cast<size_t>(k)], 1, &s);
+            x += s.cx;
+            dx_[static_cast<size_t>(k)] = x;
+        }
+    }
+    int prev = 0, shift = 0;
+    for (int k = 0; k < len; ++k) {
+        const wchar_t ch = line[static_cast<size_t>(k)];
+        const int gdiAdv = dx_[static_cast<size_t>(k)] - prev;
+        const bool digit = ch >= L'0' && ch <= L'9';
+        if (digit || ch == kFigureSpace) {
+            const int adv = digit ? digitAdv_[ch - L'0'] : digitCell_;
+            const int center = (digitCell_ - adv) / 2;
+            (*pos)[static_cast<size_t>(k)] = prev + shift + center;
+            const int fix = digitCell_ + extra - gdiAdv;
+            shift += fix;
+            if (center || fix || !digit) *plain = false;
+        } else {
+            (*pos)[static_cast<size_t>(k)] = prev + shift;
+        }
+        prev = dx_[static_cast<size_t>(k)];
+    }
+    return prev + shift;
+}
+
 bool OverlayRenderer::Render(const Config& cfg, const std::wstring& line1, const std::wstring& line2, UINT dpi) {
     if (!memDC_ || line1.empty()) return false;
     const std::wstring* lines[2] = {&line1, &line2};
@@ -286,6 +352,7 @@ bool OverlayRenderer::Render(const Config& cfg, const std::wstring& line1, const
 
     EnsureFont(cfg, dpi);
     HGDIOBJ oldFont = SelectObject(memDC_, font_);
+    EnsureDigitMetrics();
     const auto scaled = [dpi](int px) { return MulDiv(px, static_cast<int>(dpi), 96); };
     const int extra = scaled(cfg.letterSpacingPx);
     // 글자 사이 간격 (측정·그리기 모두에 반영)
@@ -294,11 +361,12 @@ bool OverlayRenderer::Render(const Config& cfg, const std::wstring& line1, const
     TEXTMETRICW tm{};
     GetTextMetricsW(memDC_, &tm);
     const int lineStep = std::max<int>(1, tm.tmHeight + scaled(cfg.lineSpacingPx)); // 줄 간격
-    SIZE sz[2]{};
+    int lineW[2]{};
+    bool plain[2] = {true, true};
     int maxW = 0;
     for (int i = 0; i < lineCount; ++i) {
-        GetTextExtentPoint32W(memDC_, lines[i]->c_str(), static_cast<int>(lines[i]->size()), &sz[i]);
-        maxW = std::max<int>(maxW, sz[i].cx);
+        lineW[i] = LayoutLine(*lines[i], extra, &pos_[i], &plain[i]);
+        maxW = std::max<int>(maxW, lineW[i]);
     }
 
     const double scale = dpi / 96.0;
@@ -324,7 +392,7 @@ bool OverlayRenderer::Render(const Config& cfg, const std::wstring& line1, const
     const bool rightAlign = cfg.corner == Corner::TopRight || cfg.corner == Corner::BottomRight;
     int lx[2]{}, ly[2]{};
     for (int i = 0; i < lineCount; ++i) {
-        lx[i] = inset + (rightAlign ? (maxW - sz[i].cx) : 0);
+        lx[i] = inset + (rightAlign ? (maxW - lineW[i]) : 0);
         ly[i] = inset + i * lineStep;
     }
 
@@ -343,18 +411,14 @@ bool OverlayRenderer::Render(const Config& cfg, const std::wstring& line1, const
         // 빠른 경로: 문자별로 캐시된 마스크를 제자리에 겹쳐 놓는다
         EnsureGlyphCache(cfg, ol, extra);
         for (int i = 0; i < lineCount; ++i) {
-            // 문자 위치는 GDI 가 잰 누적 폭을 그대로 쓴다 (대체 글꼴·글자 간격이 섞여도 TextOut 과 같은 배치)
+            // 문자 위치: GDI 가 잰 누적 폭 + 숫자 칸 고정 (LayoutLine)
             const std::wstring& line = *lines[i];
             const int len = static_cast<int>(line.size());
-            dx_.resize(line.size());
-            SIZE ext{};
-            const bool haveDx = len > 0 && GetTextExtentExPointW(memDC_, line.c_str(), len, 0, nullptr, dx_.data(), &ext);
-            int x = lx[i];
             for (int k = 0; k < len; ++k) {
                 const wchar_t ch = line[static_cast<size_t>(k)];
+                if (ch == kFigureSpace) continue; // 빈칸
                 const Glyph& g = GetGlyph(ch, cfg, ol, extra);
-                if (haveDx) x = lx[i] + (k == 0 ? 0 : dx_[static_cast<size_t>(k) - 1]);
-                const int gx = x + g.x0, gy = ly[i] + g.y0;
+                const int gx = lx[i] + pos_[i][static_cast<size_t>(k)] + g.x0, gy = ly[i] + g.y0;
                 for (int r = 0; r < g.h; ++r) {
                     const int dy = gy + r;
                     if (dy < 0 || dy >= H) continue;
@@ -369,7 +433,6 @@ bool OverlayRenderer::Render(const Config& cfg, const std::wstring& line1, const
                         if (go[c]) oRow[dx] = Screen(oRow[dx], go[c]);
                     }
                 }
-                x += g.advance + extra;
             }
         }
     } else {
@@ -378,8 +441,25 @@ bool OverlayRenderer::Render(const Config& cfg, const std::wstring& line1, const
             for (int y = 0; y < H; ++y) std::fill_n(bits_ + static_cast<size_t>(y) * surfW_, W, 0u);
         };
         auto drawLines = [&](int dx, int dy) {
-            for (int i = 0; i < lineCount; ++i)
-                TextOutW(memDC_, lx[i] + dx, ly[i] + dy, lines[i]->c_str(), static_cast<int>(lines[i]->size()));
+            for (int i = 0; i < lineCount; ++i) {
+                const int len = static_cast<int>(lines[i]->size());
+                if (plain[i]) {
+                    TextOutW(memDC_, lx[i] + dx, ly[i] + dy, lines[i]->c_str(), len);
+                    continue;
+                }
+                // 숫자 칸을 고친 줄: 문자별 원점을 직접 지정 (kFigureSpace 는 빈칸).
+                // ExtTextOut 은 lpDx 위에 글자 간격(SetTextCharacterExtra)을 한 번 더 더하므로 빼서 넘긴다.
+                draw_ = *lines[i];
+                for (wchar_t& ch : draw_)
+                    if (ch == kFigureSpace) ch = L' ';
+                const std::vector<int>& p = pos_[i];
+                lpDx_.resize(draw_.size());
+                for (int k = 0; k < len; ++k)
+                    lpDx_[static_cast<size_t>(k)] =
+                        k + 1 < len ? p[static_cast<size_t>(k) + 1] - p[static_cast<size_t>(k)] - extra : 0;
+                ExtTextOutW(memDC_, lx[i] + p[0] + dx, ly[i] + dy, 0, nullptr, draw_.c_str(), static_cast<UINT>(len),
+                            lpDx_.data());
+            }
         };
         auto copyCoverage = [&](std::vector<uint8_t>& mask) {
             for (int y = 0; y < H; ++y)

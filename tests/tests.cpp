@@ -297,6 +297,13 @@ static void TestRendererEquivalence() {
     Config malgun = thick;
     malgun.fontName = L"맑은 고딕";
     cases.push_back({"FG 2-line Malgun outline 144dpi", malgun, true, 144});
+    // 숫자 폭이 제각각인 글꼴 (숫자 칸 고정 경로)
+    Config bahn = d;
+    bahn.fontName = L"Bahnschrift";
+    cases.push_back({"FG 2-line Bahnschrift 120dpi", bahn, true, 120});
+    Config bahnOne = one;
+    bahnOne.fontName = L"Bahnschrift";
+    cases.push_back({"FG 1-line Bahnschrift spacing right", bahnOne, true, 96});
 
     auto snap = [](int fps, double ms, int l1, int l01) {
         MetricsSnapshot s;
@@ -589,21 +596,22 @@ static void TestFrameGen() {
     CHECK(l1 == L"240 / 60" && l2.empty());
     c.compact = false;
     FormatOverlayLines(c, st, &l1, &l2);
-    CHECK(l1 == L"240 FPS ( 4.2 ms)  DLSS FG \x00D7" L"4");
-    CHECK(l2 == L"생성 전 60 FPS | 1%  52 | 0.1%  48"); // Low 는 생성 전 프레임 기준
+    // 자릿수 맞춤 공백은 숫자 폭 공백 U+2007 (\x2007 뒤에 숫자가 오면 리터럴을 끊어야 한다)
+    CHECK(l1 == L"240 FPS (\x2007" L"4.2 ms)  DLSS FG \x00D7" L"4");
+    CHECK(l2 == L"생성 전 60 FPS | 1% \x2007" L"52 | 0.1% \x2007" L"48"); // Low 는 생성 전 프레임 기준
     c.detailLines = 1;
     c.itemSpacing = 2;
     FormatOverlayLines(c, st, &l1, &l2);
-    CHECK(l1 == L"240 FPS   4.2 ms  DLSS FG \x00D7" L"4  생성 전 60  1%  52  0.1%  48");
+    CHECK(l1 == L"240 FPS  \x2007" L"4.2 ms  DLSS FG \x00D7" L"4  생성 전 60  1% \x2007" L"52  0.1% \x2007" L"48");
     // 생성 전 FPS 끄기 → 기존 표시 (Low 도 화면 프레임 기준), 기술 이름은 유지
     c.detailLines = 2;
     c.showBaseFps = false;
     FormatOverlayLines(c, st, &l1, &l2);
-    CHECK(l1 == L"240 FPS ( 4.2 ms)  DLSS FG \x00D7" L"4" && l2 == L"1% 214 | 0.1% 190");
+    CHECK(l1 == L"240 FPS (\x2007" L"4.2 ms)  DLSS FG \x00D7" L"4" && l2 == L"1% 214 | 0.1% 190");
     c.showTech = false;
     st.tech.clear();
     FormatOverlayLines(c, st, &l1, &l2);
-    CHECK(l1 == L"240 FPS ( 4.2 ms)");
+    CHECK(l1 == L"240 FPS (\x2007" L"4.2 ms)");
     // 프레임 생성이 아니면 컴팩트는 그대로
     Config cc;
     st.fg = {};
@@ -613,7 +621,63 @@ static void TestFrameGen() {
     st.fg = FrameGenState{true, 4};
     st.idle = true;
     FormatOverlayLines(cc, st, &l1, &l2);
-    CHECK(l1 == L" --");
+    CHECK(l1 == L"\x2007--");
+}
+
+// 숫자 칸 고정: 값만 바뀌면 오버레이 폭·글자 위치가 그대로여야 한다 (가변폭 글꼴 포함)
+static void TestTabularDigits() {
+    std::printf("[overlay renderer: fixed digit cells]\n");
+    auto widthOf = [](const Config& cfg, const OverlayStats& st, UINT dpi) {
+        std::wstring l1, l2;
+        FormatOverlayLines(cfg, st, &l1, &l2);
+        OverlayRenderer r;
+        r.Render(cfg, l1, l2, dpi);
+        return r.Width();
+    };
+    auto stats = [](int fps, double ms, int low1, int low01) {
+        OverlayStats st;
+        st.idle = false;
+        st.shown.hasData = true;
+        st.shown.fps = fps;
+        st.shown.avgMs = ms;
+        st.shown.low1Valid = st.shown.low01Valid = true;
+        st.shown.low1 = low1;
+        st.shown.low01 = low01;
+        return st;
+    };
+    // Bahnschrift: 숫자 폭이 제각각 (24px 에서 '1' 8px, '4' 14px), Segoe UI: 숫자 폭은 같지만 공백이 좁다
+    for (const wchar_t* font : {L"Bahnschrift", L"Segoe UI", L"Consolas"}) {
+        for (bool compact : {true, false}) {
+            Config c;
+            c.fontName = font;
+            c.compact = compact;
+            c.detailLines = 1;
+            const int a = widthOf(c, stats(111, 1.1, 111, 11), 120);
+            const int b = widthOf(c, stats(888, 8.8, 808, 88), 120);
+            const int d = widthOf(c, stats(47, 21.3, 9, 4), 120);
+            std::printf("  %-12ls %-8s width 111=%d 888=%d 47=%d\n", font, compact ? "compact" : "1-line", a, b, d);
+            CHECK(a == b && b == d);
+        }
+    }
+    // 같은 폭 안에서 숫자는 칸 가운데: "1" 하나만 그린 결과의 잉크 중심 ≈ "8" 의 잉크 중심
+    Config c;
+    c.fontName = L"Bahnschrift";
+    c.outline = OutlineMode::None;
+    auto inkCenter = [&](const wchar_t* s) {
+        OverlayRenderer r;
+        r.Render(c, s, L"", 96);
+        long long sum = 0, n = 0;
+        for (int y = 0; y < r.Height(); ++y)
+            for (int x = 0; x < r.Width(); ++x) {
+                const int a = static_cast<int>(r.Pixels()[y * r.Stride() + x] >> 24);
+                sum += static_cast<long long>(a) * x;
+                n += a;
+            }
+        return n ? static_cast<double>(sum) / n : 0.0;
+    };
+    const double c1 = inkCenter(L"1"), c8 = inkCenter(L"8");
+    std::printf("  ink center '1' %.2f, '8' %.2f\n", c1, c8);
+    CHECK(std::fabs(c1 - c8) < 1.5);
 }
 
 int main() {
@@ -624,6 +688,7 @@ int main() {
     TestSelector();
     TestDwmStreams();
     TestRendererEquivalence();
+    TestTabularDigits();
     TestHotkeys();
     TestConfig();
     TestFrameGen();

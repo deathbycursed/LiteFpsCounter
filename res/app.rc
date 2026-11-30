@@ -14,8 +14,8 @@ IDI_APP ICON "app.ico"
 // 버전 정보
 // ---------------------------------------------------------------------------
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,2,1,0
- PRODUCTVERSION 0,2,1,0
+ FILEVERSION 0,3,0,0
+ PRODUCTVERSION 0,3,0,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -27,11 +27,11 @@ BEGIN
         BLOCK "041204b0"
         BEGIN
             VALUE "FileDescription", "LiteFpsCounter - 무침투 초경량 FPS 카운터"
-            VALUE "FileVersion", "0.2.1.0"
+            VALUE "FileVersion", "0.3.0.0"
             VALUE "InternalName", "LiteFpsCounter"
             VALUE "OriginalFilename", "LiteFpsCounter.exe"
             VALUE "ProductName", "LiteFpsCounter"
-            VALUE "ProductVersion", "0.2.1.0"
+            VALUE "ProductVersion", "0.3.0.0"
         END
     END
     BLOCK "VarFileInfo"

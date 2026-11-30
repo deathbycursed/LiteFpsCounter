@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0"
           xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
-  <assemblyIdentity type="win32" name="LiteFpsConfig" version="0.2.1.0" processorArchitecture="*"/>
+  <assemblyIdentity type="win32" name="LiteFpsConfig" version="0.3.0.0" processorArchitecture="*"/>
   <description>LiteFpsCounter 설정 편집기</description>
 
   <!-- 설정 파일만 고치므로 관리자 권한 불필요 -->

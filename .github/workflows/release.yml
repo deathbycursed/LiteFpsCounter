@@ -1,0 +1,90 @@
+# 릴리스에 LiteFpsCounter-<태그>.zip (LiteFpsCounter.exe + LiteFpsConfig.exe + LICENSE.txt) 을 붙인다.
+#
+# - 릴리스를 발행하면: 그 태그의 소스로 Release 빌드 → zip → 릴리스에 첨부
+# - 수동 실행(Actions 탭 → Release zip → Run workflow):
+#     from = assets : 릴리스에 이미 올라간 exe 두 개를 그대로 zip 으로 묶어 첨부 (예전 릴리스용)
+#     from = build  : 그 태그를 다시 빌드해서 zip 으로 묶음
+#     publish = false 이면 릴리스는 건드리지 않고 Actions 아티팩트로만 남긴다 (빌드 확인용)
+name: Release zip
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "릴리스 태그 (예: v0.3.1)"
+        required: true
+      from:
+        description: "exe 출처"
+        type: choice
+        options: [assets, build]
+        default: assets
+      publish:
+        description: "릴리스에 zip 첨부"
+        type: boolean
+        default: true
+      remove_exe:
+        description: "zip 첨부 후 릴리스의 개별 exe 삭제"
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+
+jobs:
+  zip:
+    runs-on: windows-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      FROM: ${{ github.event_name == 'release' && 'build' || inputs.from }}
+      PUBLISH: ${{ github.event_name == 'release' || inputs.publish }}
+      REMOVE_EXE: ${{ github.event_name == 'release' || inputs.remove_exe }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.TAG }}
+
+      - name: Build
+        if: env.FROM == 'build'
+        shell: cmd
+        run: |
+          call build.cmd Release || exit /b 1
+          mkdir pkg
+          copy build\Release\LiteFpsCounter.exe pkg\ || exit /b 1
+          copy build\Release\LiteFpsConfig.exe pkg\ || exit /b 1
+
+      - name: Download released exe
+        if: env.FROM == 'assets'
+        shell: pwsh
+        run: |
+          gh release download $env:TAG --repo $env:GITHUB_REPOSITORY --dir pkg `
+            --pattern LiteFpsCounter.exe --pattern LiteFpsConfig.exe
+
+      - name: Zip
+        shell: pwsh
+        run: |
+          Copy-Item LICENSE pkg\LICENSE.txt
+          $zip = "LiteFpsCounter-$env:TAG.zip"
+          Compress-Archive -Path pkg\LiteFpsCounter.exe, pkg\LiteFpsConfig.exe, pkg\LICENSE.txt -DestinationPath $zip -CompressionLevel Optimal
+          Get-ChildItem pkg, $zip | Format-Table Name, Length
+          Get-FileHash pkg\*.exe, $zip -Algorithm SHA256 | Format-Table Hash, Path
+          "ZIP=$zip" >> $env:GITHUB_ENV
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ZIP }}
+          path: ${{ env.ZIP }}
+
+      - name: Attach to release
+        if: env.PUBLISH == 'true'
+        shell: pwsh
+        run: |
+          gh release upload $env:TAG $env:ZIP --repo $env:GITHUB_REPOSITORY --clobber
+          if ($env:REMOVE_EXE -eq 'true') {
+            foreach ($f in 'LiteFpsCounter.exe', 'LiteFpsConfig.exe') {
+              gh release delete-asset $env:TAG $f --repo $env:GITHUB_REPOSITORY --yes 2>$null
+            }
+          }
+          $global:LASTEXITCODE = 0   # 지울 exe 가 없던 경우는 실패로 치지 않음

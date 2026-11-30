@@ -24,8 +24,6 @@
   <a href="#빌드">빌드</a>
 </p>
 
-<!-- 스크린샷 자리: docs/screenshot.png (게임 위에 오버레이가 떠 있는 화면) -->
-
 </div>
 
 > **왜 만들었나** — FRAPS처럼 가볍고 단순한 FPS 카운터가 필요했지만 FRAPS는 최신 환경 호환성 문제가 있고, RivaTuner + MSI Afterburner 조합은 쓰고 싶지 않아서 AI로 만든 **AI 슬롭**입니다.
@@ -44,9 +42,9 @@
 
 ## 다운로드
 
-**[최신 릴리스](https://github.com/deathbycursed/LiteFpsCounter/releases/latest)** 에서 두 파일을 받아 **같은 폴더**에 두면 끝입니다. 설치 · 런타임 불필요 (x64, 정적 링크).
+**[최신 릴리스](https://github.com/deathbycursed/LiteFpsCounter/releases/latest)** 에서 `LiteFpsCounter-v버전.zip` 을 받아 아무 폴더에 압축을 풀면 끝입니다. 설치 · 런타임 불필요 (x64, 정적 링크).
 
-| 파일 | 크기 | 역할 | 권한 |
+| zip 안의 파일 | 크기 | 역할 | 권한 |
 | :--- | :---: | :--- | :---: |
 | `LiteFpsCounter.exe` | ~345 KB | 트레이 상주 · 측정 · 오버레이 | 관리자 *(ETW 세션)* |
 | `LiteFpsConfig.exe` | ~260 KB | 설정 편집기 (실제 크기 미리보기) | 일반 사용자 |

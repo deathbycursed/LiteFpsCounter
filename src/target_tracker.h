@@ -33,7 +33,8 @@ public:
     void Uninstall();
 
     // 포그라운드 창을 평가해 측정 대상인지 판단한다.
-    ForegroundKind Evaluate(HWND fg, TargetInfo* out) const;
+    // current: 지금 측정 중인 대상. 같은 프로세스의 창이면 프로세스 스냅샷 없이 current 를 그대로 돌려준다.
+    ForegroundKind Evaluate(HWND fg, TargetInfo* out, const TargetInfo* current) const;
     // 진단용: 지정 PID 의 가장 큰 보이는 최상위 창을 대상으로 평가한다.
     ForegroundKind EvaluatePid(uint32_t pid, TargetInfo* out) const;
     // 대상 프로세스 트리를 다시 스캔한다 (늦게 생성된 자식 프로세스 대응)

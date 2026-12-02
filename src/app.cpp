@@ -323,8 +323,12 @@ void App::ScheduleTrim() {
 void App::UpdateDwmTargetHz() {
     if (!etw_ || !target_.valid) return;
     // 다중 모니터(주사율 상이)에서 DWM 폴백이 다른 모니터의 합성까지 세지 않도록 대상 모니터 주사율 전달
-    uint32_t hz = 0;
     HMONITOR mon = MonitorFromWindow(target_.hwnd, MONITOR_DEFAULTTONEAREST);
+    // EnumDisplaySettings 는 드라이버까지 조회해 느리다: 모니터가 바뀔 때만 다시 읽는다 (해상도·주사율 변경 시
+    // WM_DISPLAYCHANGE 에서 캐시를 버린다)
+    if (mon == hzMonitor_) return;
+    hzMonitor_ = mon;
+    uint32_t hz = 0;
     MONITORINFOEXW mi{};
     mi.cbSize = sizeof(mi);
     DEVMODEW dm{};
@@ -443,7 +447,10 @@ LRESULT App::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DISPLAYCHANGE:
     case WM_SETTINGCHANGE:
         if (target_.valid) {
-            if (msg == WM_DISPLAYCHANGE) UpdateDwmTargetHz();
+            if (msg == WM_DISPLAYCHANGE) {
+                hzMonitor_ = nullptr; // 주사율이 바뀌었을 수 있다
+                UpdateDwmTargetHz();
+            }
             overlay_.UpdatePlacement(target_.hwnd);
         }
         return 0;
@@ -478,7 +485,7 @@ void App::OnForeground(HWND hwnd) {
     ++foregroundEvents_;
     TargetInfo t;
     const ForegroundKind kind =
-        opt_.targetPid ? tracker_.EvaluatePid(opt_.targetPid, &t) : tracker_.Evaluate(hwnd, &t);
+        opt_.targetPid ? tracker_.EvaluatePid(opt_.targetPid, &t) : tracker_.Evaluate(hwnd, &t, &target_);
     if (kind != ForegroundKind::Target) {
         // 시스템 창 / 자체 프로세스: 측정 대상은 유지하고 오버레이만 일시 숨김
         foregroundIgnored_ = true;

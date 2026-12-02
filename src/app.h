@@ -78,6 +78,7 @@ private:
     bool EnsureCom();
     void ScheduleTrim();
     void UpdateDwmTargetHz();
+    HMONITOR hzMonitor_ = nullptr; // UpdateDwmTargetHz 가 마지막으로 주사율을 읽은 모니터
 
     // 프레임 생성 / 업스케일러
     void ResetFrameGen();

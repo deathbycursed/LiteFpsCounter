@@ -117,3 +117,4 @@ if ($dumps.Count) { Write-Host "실패·주의 시나리오의 렌더러 결과�
 Write-Host "로그: $Out"
 if ($failed) { Write-Host "$failed 개 실패"; exit 1 }
 Write-Host "모두 통과"
+exit 0

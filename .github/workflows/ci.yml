@@ -1,0 +1,29 @@
+# push 마다 Windows 에서 Release 빌드 + 단위 테스트
+name: CI
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        shell: cmd
+        run: call build.cmd Release
+
+      - name: Unit tests
+        shell: cmd
+        run: build\Release\lfc_tests.exe
+
+      - name: Sizes
+        shell: pwsh
+        run: Get-ChildItem build\Release\*.exe | Format-Table Name, Length

@@ -13,6 +13,7 @@ $ErrorActionPreference = "Stop"
 $Bin = (Resolve-Path $Bin).Path
 if (-not $Out) { $Out = Join-Path ([IO.Path]::GetTempPath()) ("lfc_e2e_" + [DateTime]::Now.ToString("yyyyMMdd_HHmmss")) }
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
+$Out = (Resolve-Path $Out).Path   # 렌더러는 빌드 폴더에서 실행되므로 절대 경로로
 $app = Join-Path $Bin "lfc_testapp.exe"
 $lfc = Join-Path $Bin "LiteFpsCounter.exe"
 
@@ -53,7 +54,8 @@ foreach ($s in $scenarios) {
     $last = if ($lines.Count) { $lines[-1] } else { "" }
     $gotFps = if ($last -match 'FPS\s+(\d+)') { [int]$Matches[1] } else { -1 }
     if ($refFps -le 0 -or $gotFps -lt 0) {
-        $ok = $false; $note = "결과 없음 (렌더러 또는 측정 실패)"
+        $ok = $false
+        $note = if ($refFps -le 0) { "렌더러 결과 없음" } else { "LiteFpsCounter 측정 줄 없음" }
     } else {
         $err = [Math]::Abs($gotFps - $refFps) / $refFps
         if ($err -gt 0.03) { $ok = $false; $note = "FPS 차이 {0:P1}" -f $err }

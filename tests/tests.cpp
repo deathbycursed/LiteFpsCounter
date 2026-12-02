@@ -468,6 +468,90 @@ static void TestProviderResolution() {
     }
 }
 
+static void TestPresentEvents() {
+    std::printf("[present events: start-only / DO_NOT_WAIT]\n");
+    auto etw = std::make_unique<EtwCollector>();
+    etw->PrepareForTest();
+    const uint32_t pid = 4242;
+    etw->SetTargetPids(&pid, 1);
+    const GUID dxgi = {0xCA11C036, 0x0102, 0x4A2D, {0xA6, 0xAD, 0xF0, 0x3C, 0xFE, 0xD5, 0xD3, 0xC9}};
+    const GUID d3d9 = {0x783ACA0A, 0x790E, 0x4D7F, {0x84, 0x51, 0xAA, 0x85, 0x05, 0x11, 0xC6, 0xB9}};
+    auto send = [&](const GUID& g, USHORT id, uint32_t p, uint32_t tid, uint64_t ts, std::vector<uint8_t> payload) {
+        EVENT_RECORD r{};
+        r.EventHeader.ProviderId = g;
+        r.EventHeader.EventDescriptor.Id = id;
+        r.EventHeader.ProcessId = p;
+        r.EventHeader.ThreadId = tid;
+        r.EventHeader.TimeStamp.QuadPart = static_cast<LONGLONG>(ts);
+        r.UserData = payload.data();
+        r.UserDataLength = static_cast<USHORT>(payload.size());
+        etw->HandleEventForTest(&r);
+    };
+    auto start = [](uint32_t flags) { // Present_Start: pSwapchain(8), Flags(4), SyncInterval(4)
+        std::vector<uint8_t> v(16, 0);
+        std::memcpy(v.data() + 8, &flags, 4);
+        return v;
+    };
+    auto stop = [](int32_t hr) { // Present_Stop: Result(4)
+        std::vector<uint8_t> v(4);
+        std::memcpy(v.data(), &hr, 4);
+        return v;
+    };
+    const int32_t stillDrawing = static_cast<int32_t>(0x887A000A); // DXGI_ERROR_WAS_STILL_DRAWING
+    FrameEvent out[16];
+
+    // 일반 Present: 시작 이벤트만으로 센다 (끝 이벤트가 와도 두 번 세지 않는다)
+    send(dxgi, 42, pid, 1, 100, start(0));
+    size_t n = etw->Drain(out, 16);
+    CHECK(n == 1 && out[0].qpc == 100 && out[0].kind == FrameKind::Dxgi);
+    send(dxgi, 43, pid, 1, 101, stop(0));
+    CHECK(etw->Drain(out, 16) == 0);
+    // 점검용 Present(DXGI_PRESENT_TEST)·다른 프로세스는 세지 않는다
+    send(dxgi, 42, pid, 1, 200, start(0x1));
+    send(dxgi, 42, 999, 1, 201, start(0));
+    CHECK(etw->Drain(out, 16) == 0);
+
+    // DO_NOT_WAIT: 끝 이벤트를 구독하기 전에는 시작으로 세고, 구독을 요청한다
+    CHECK(!etw->PresentStopEnabled());
+    CHECK(!etw->UpdatePresentStop());
+    send(dxgi, 42, pid, 1, 300, start(0x8));
+    CHECK(etw->Drain(out, 16) == 1);
+    CHECK(etw->UpdatePresentStop());
+    CHECK(etw->PresentStopEnabled());
+    CHECK(!etw->UpdatePresentStop()); // 한 번만
+
+    // 구독 후: 실패한 Present 는 세지 않고, 성공한 Present 는 시작 시각으로 센다
+    send(dxgi, 42, pid, 1, 400, start(0x8));
+    send(dxgi, 43, pid, 1, 401, stop(stillDrawing));
+    send(dxgi, 42, pid, 1, 402, start(0x8));
+    send(dxgi, 43, pid, 1, 403, stop(stillDrawing));
+    send(dxgi, 42, pid, 1, 404, start(0x8));
+    send(dxgi, 43, pid, 1, 405, stop(0));
+    n = etw->Drain(out, 16);
+    CHECK(n == 1 && out[0].qpc == 404);
+    // DO_NOT_WAIT 가 아닌 Present 는 구독 후에도 시작으로 바로 센다
+    send(dxgi, 42, pid, 2, 500, start(0));
+    send(dxgi, 43, pid, 2, 501, stop(0));
+    n = etw->Drain(out, 16);
+    CHECK(n == 1 && out[0].qpc == 500);
+    // 끝 이벤트 없이 다음 Present 가 오면 앞의 것은 버린다 (같은 시각으로 두 번 세지 않음)
+    send(dxgi, 42, pid, 3, 600, start(0x8));
+    send(dxgi, 42, pid, 3, 610, start(0x8));
+    send(dxgi, 43, pid, 3, 611, stop(0));
+    n = etw->Drain(out, 16);
+    CHECK(n == 1 && out[0].qpc == 610);
+
+    // D3D9: D3DPRESENT_DONOTWAIT = 0x1 (구독이 켜진 상태)
+    send(d3d9, 1, pid, 4, 700, start(0));
+    send(d3d9, 2, pid, 4, 701, stop(0));
+    send(d3d9, 1, pid, 4, 710, start(0x1));
+    send(d3d9, 2, pid, 4, 711, stop(static_cast<int32_t>(0x8876021C))); // D3DERR_WASSTILLDRAWING
+    send(d3d9, 1, pid, 4, 720, start(0x1));
+    send(d3d9, 2, pid, 4, 721, stop(0));
+    n = etw->Drain(out, 16);
+    CHECK(n == 2 && out[0].qpc == 700 && out[1].qpc == 720 && out[0].kind == FrameKind::D3d9);
+}
+
 // TraceLogging 메타데이터 만들기 (테스트용)
 struct TlBuilder {
     std::vector<uint8_t> meta{0, 0, 0}; // Size(2) + 태그 1바이트(0 = 끝)
@@ -686,6 +770,7 @@ int main() {
     TestMetricsStutter();
     TestMetricsGuardsAndGaps();
     TestSelector();
+    TestPresentEvents();
     TestDwmStreams();
     TestRendererEquivalence();
     TestTabularDigits();

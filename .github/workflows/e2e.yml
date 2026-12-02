@@ -1,0 +1,57 @@
+# 실측 검증: Windows 러너에서 검증 렌더러를 띄우고 LiteFpsCounter 측정값과 비교한다.
+# 러너에 GPU 가 없으면 Microsoft Basic Render Driver(소프트웨어)로 그린다.
+name: E2E
+
+on:
+  push:
+    branches: ["**"]
+    paths: ["src/**", "tests/**", "CMakeLists.txt", ".github/workflows/e2e.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        shell: cmd
+        run: call build.cmd Release
+
+      - name: Display
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_VideoController | Format-Table Name, CurrentRefreshRate, CurrentHorizontalResolution, CurrentVerticalResolution
+          whoami /groups | Select-String "High Mandatory" | ForEach-Object { "elevated: yes" }
+
+      - name: E2E
+        shell: pwsh
+        run: .\tests\e2e.ps1 -Bin build\Release -Fps 30 -Out e2e-logs
+
+      # 비교용: 같은 렌더러를 최신 릴리즈 LiteFpsCounter 로 잰다 (실패해도 작업 결과에는 영향 없음)
+      - name: Baseline (latest release)
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download --repo ${{ github.repository }} --pattern "*.zip" --dir base
+          $z = Get-ChildItem base -Filter *.zip | Select-Object -First 1
+          Expand-Archive $z.FullName base\x
+          $exe = (Get-ChildItem base\x -Recurse -Filter LiteFpsCounter.exe | Select-Object -First 1).FullName
+          .\tests\e2e.ps1 -Bin build\Release -Lfc $exe -Fps 30 -Out e2e-base -Only d3d11,gl,many-procs
+          # 같은 조건에서 이번 빌드를 바로 다시 잰다 (콜백/s 를 나란히 비교)
+          .\tests\e2e.ps1 -Bin build\Release -Fps 30 -Out e2e-cur -Only d3d11,gl,many-procs
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-logs
+          path: |
+            e2e-logs
+            e2e-base
+            e2e-cur

@@ -79,14 +79,30 @@ public:
     void SetFrameGenProviders(bool ipm, bool pcl);
     // 메인 스레드: 소스 잠금 후 불필요한 Provider 끄기 (Tier 0 → DxgKrnl·DWM 끔, Tier 1 → DWM 끔)
     void TrimProviders(int lockedTier);
+    // 메인 스레드: 런타임 Present(DXGI/D3D9) 소스로 잠긴 뒤 호출. 프로세스가 8개를 넘어 Provider PID 필터 없이
+    // 켰던 대상(브라우저·Electron 앱 등)이면, 잠긴 PID 를 넣은 8개로 필터를 걸어 다시 켠다.
+    // 그러면 다른 앱(배경화면·영상·다른 게임 등)의 DXGI/D3D9 Present 이벤트가 아예 생기지 않는다. 다시 켰으면 true
+    bool NarrowTargetFilter(uint32_t lockedPid, const uint32_t* pids, size_t count);
+    // Provider 측 PID 필터에 넣은 PID 수 (0 = 필터 없음, 콜백에서 거름)
+    size_t ProviderPidFilterCount() const { return filterPidCount_; }
+    // 진단: 시작 전에 부르면 공용 버퍼 대신 기존 코어별 ETW 버퍼로 세션을 만든다 (비교용)
+    void SetPerCpuBuffers(bool on) { perCpuBuffers_ = on; }
+    bool SharedBuffers() const { return sharedBuffers_; }
     // 메인 스레드: 측정 일시정지 (프로세스 DLL 감시를 뺀 모든 Provider 끔)
     void DisableAll();
+    // 메인 스레드: 대상이 DO_NOT_WAIT Present 를 쓰는 것이 보이면 Present 끝 이벤트(성공 여부)도 구독한다.
+    // 평소에는 Present 시작 이벤트만 받는다 (게임이 기록하는 ETW 이벤트가 프레임당 1개). 켰으면 true
+    bool UpdatePresentStop();
+    bool PresentStopEnabled() const { return presentStop_.load(std::memory_order_relaxed); }
 
     // 메인 스레드: 정렬된 PID 집합이 불러온 업스케일·프레임 생성 DLL → Tech:: 플래그
     uint32_t TechForPids(const uint32_t* sortedPids, size_t count) const;
     // 메인 스레드: DLL 감시를 켠 뒤에 시작한 프로세스인가 (= 불러온 DLL 을 빠짐없이 봤다). 핸들을 열지 않는다
     bool StartedAfterImageWatch(uint32_t pid) const;
+    // 메인 스레드: 감시 시작 전부터 있었고 아직 살아 있는 프로세스 수 (진단)
+    size_t PreexistingCount() const;
     int EnabledCount() const;
+    bool PclEnabled() const { return enabled_[kPcl]; }
     // 메인 스레드: Dwm-Core 폴백 이벤트 수용 여부
     void SetAcceptDwm(bool accept) { acceptDwm_.store(accept, std::memory_order_relaxed); }
     // 메인 스레드: DxgKrnl 이벤트 수용 여부 (런타임 Present 소스로 잠기면 끈다)
@@ -104,6 +120,7 @@ public:
         uint64_t frameTypes = 0;  // Intel-PresentMon 프레임 종류 이벤트
         ULONG etwEventsLost = 0;  // 세션 레벨 손실
         ULONG etwBuffersLost = 0;
+        ULONG etwBuffers = 0;     // 세션이 잡은 버퍼 수 (커널 메모리 = 이 수 × 8 KB)
     };
     Stats GetStats();
 
@@ -113,6 +130,10 @@ public:
     // 세션명으로 잔여 세션을 중지한다 (앱 시작 시 / 비상 종료 경로). 중지한 세션이 있었으면 true.
     static bool StopSessionByName();
 
+    // 테스트용: ETW 세션 없이 이벤트 처리 경로를 시험한다 (내장 Provider 값으로 준비)
+    void PrepareForTest() { providers_ = BuiltinProviders(); }
+    void HandleEventForTest(const EVENT_RECORD* rec) { HandleEvent(rec); }
+
 private:
     static void WINAPI OnEventRecord(PEVENT_RECORD rec);
     static DWORD WINAPI ConsumerThreadMain(LPVOID param);
@@ -121,6 +142,7 @@ private:
     enum ProviderIndex { kDxgi = 0, kD3d9, kDxgk, kDwm, kKproc, kPcl, kIpm, kProviderCount };
     const ProviderPlan& Plan(int i) const;
     bool EnableProvider(const ProviderPlan& plan, const uint32_t* pids, size_t pidCount, bool log);
+    bool IsPresentStopId(USHORT id) const;
     void DisableProvider(int i);
     void EnableForTarget(int i); // 대상 PID 필터(있으면)를 걸어 다시 켠다
     void Push(uint64_t qpc, uint32_t pid, FrameKind kind, uint8_t frameType = 0, uint8_t origin = 0) noexcept;
@@ -128,6 +150,8 @@ private:
     void HandlePcl(const EVENT_RECORD* rec) noexcept;
     void TechUpdate(uint32_t pid, uint32_t bit, bool set) noexcept;
     void TechClear(uint32_t pid) noexcept;
+    void SnapshotPreexisting();
+    void ForgetPreexisting(uint32_t pid) noexcept;
 
     // DXGI / D3D9 Present Start-Stop 짝 맞춤 (스레드 ID 기준, 고정 크기·무할당)
     struct PendingPresent {
@@ -150,6 +174,8 @@ private:
     uint32_t filterPids_[MAX_EVENT_FILTER_PID_COUNT] = {};
     size_t filterPidCount_ = 0;
     bool wantIpm_ = false, wantPcl_ = false;
+    bool perCpuBuffers_ = false; // 진단 옵션
+    bool sharedBuffers_ = false; // 공용 버퍼로 세션을 만들었음
     TRACEHANDLE session_ = 0;
     TRACEHANDLE consumer_ = INVALID_PROCESSTRACE_HANDLE;
     HANDLE thread_ = nullptr;
@@ -167,7 +193,14 @@ private:
     // 해당 DLL 을 불러온 프로세스(게임)만 들어오므로 작게 둔다.
     static constexpr size_t kTechSlots = 32;
     std::atomic<uint64_t> techSlots_[kTechSlots]{};
-    // DLL 감시 시작 후 실행된 프로세스 PID (최근 512개, Consumer 가 순환 기록)
+    // DLL 감시를 켠 시점에 이미 있던 프로세스 PID (Toolhelp 스냅샷, 핸들을 열지 않음).
+    // 프로세스 시작·종료 이벤트가 오면 Consumer 가 지운다 (PID 재사용 대비). 여기에 없는 살아 있는 프로세스는
+    // 감시 시작 뒤에 실행됐으므로 불러온 DLL 을 모두 봤다. 0 = 빈 슬롯
+    static constexpr size_t kPreSlots = 2048;
+    std::atomic<uint32_t> preexisting_[kPreSlots]{};
+    size_t preCount_ = 0;          // 스냅샷으로 채운 슬롯 수 (이후 늘지 않는다)
+    bool preOverflow_ = false;     // 프로세스가 kPreSlots 보다 많았음 → 아래 순환 기록으로 판단
+    // 넘쳤을 때만 쓰는 예비 판단: 감시 시작 후 실행된 프로세스 PID (최근 512개, Consumer 가 순환 기록)
     static constexpr size_t kStartedSlots = 512;
     std::atomic<uint32_t> started_[kStartedSlots]{};
     size_t startedNext_ = 0;
@@ -185,6 +218,9 @@ private:
     std::atomic<uint64_t> dwmDuplicates_{0};
     std::atomic<uint64_t> dwmOtherOutput_{0};
     std::atomic<uint32_t> dwmTargetHz_{0};
+    // Present 끝 이벤트 구독 여부 (메인이 쓰고 Consumer 가 읽음) / 대상이 DO_NOT_WAIT Present 를 썼음 (Consumer → 메인)
+    std::atomic<bool> presentStop_{false};
+    std::atomic<bool> sawDoNotWait_{false};
 
     SpscRing<FrameEvent, kRingCapacity> ring_;
 };

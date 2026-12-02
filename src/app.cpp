@@ -30,6 +30,8 @@ constexpr UINT kTrimDelayMs = 3000;  // 시작·대상 변경·설정 창 닫힘
 constexpr UINT kDrainDelayMs = 30;   // Flush 후 Consumer 스레드가 버퍼를 비울 시간
 constexpr double kIdleSec = 1.5;     // 4.2 유휴 판정
 constexpr double kRescanSec = 2.0;   // 소스 미확정 시 프로세스 트리 재스캔 주기
+constexpr double kPclProbeSec = 5.0;    // 먼저 실행된 게임: Reflex 마커로 프레임 생성을 확인하는 시간
+constexpr double kPclReprobeSec = 60.0; // 프레임 생성이 없었으면 이만큼 쉬었다가 다시 확인
 constexpr UINT kTrayId = 1;
 
 enum HotkeyId : int { kHkToggle = 1, kHkCorner = 2, kHkMode = 3, kHkReset = 4 };
@@ -241,6 +243,7 @@ bool App::Init(std::wstring* error) {
     held_.resize(EtwCollector::kRingCapacity);   // 64 KB
 
     etw_ = std::make_unique<EtwCollector>();
+    etw_->SetPerCpuBuffers(opt_.perCpuBuffers);
     if (!etw_->Start(error)) {
 #ifdef LFC_DEV_ALLOW_NO_ETW
         // 개발용 빌드: 관리자 권한 없이 UI/오버레이 동작만 확인
@@ -323,8 +326,12 @@ void App::ScheduleTrim() {
 void App::UpdateDwmTargetHz() {
     if (!etw_ || !target_.valid) return;
     // 다중 모니터(주사율 상이)에서 DWM 폴백이 다른 모니터의 합성까지 세지 않도록 대상 모니터 주사율 전달
-    uint32_t hz = 0;
     HMONITOR mon = MonitorFromWindow(target_.hwnd, MONITOR_DEFAULTTONEAREST);
+    // EnumDisplaySettings 는 드라이버까지 조회해 느리다: 모니터가 바뀔 때만 다시 읽는다 (해상도·주사율 변경 시
+    // WM_DISPLAYCHANGE 에서 캐시를 버린다)
+    if (mon == hzMonitor_) return;
+    hzMonitor_ = mon;
+    uint32_t hz = 0;
     MONITORINFOEXW mi{};
     mi.cbSize = sizeof(mi);
     DEVMODEW dm{};
@@ -443,7 +450,10 @@ LRESULT App::HandleMessage(UINT msg, WPARAM wp, LPARAM lp) {
     case WM_DISPLAYCHANGE:
     case WM_SETTINGCHANGE:
         if (target_.valid) {
-            if (msg == WM_DISPLAYCHANGE) UpdateDwmTargetHz();
+            if (msg == WM_DISPLAYCHANGE) {
+                hzMonitor_ = nullptr; // 주사율이 바뀌었을 수 있다
+                UpdateDwmTargetHz();
+            }
             overlay_.UpdatePlacement(target_.hwnd);
         }
         return 0;
@@ -478,7 +488,7 @@ void App::OnForeground(HWND hwnd) {
     ++foregroundEvents_;
     TargetInfo t;
     const ForegroundKind kind =
-        opt_.targetPid ? tracker_.EvaluatePid(opt_.targetPid, &t) : tracker_.Evaluate(hwnd, &t);
+        opt_.targetPid ? tracker_.EvaluatePid(opt_.targetPid, &t) : tracker_.Evaluate(hwnd, &t, &target_);
     if (kind != ForegroundKind::Target) {
         // 시스템 창 / 자체 프로세스: 측정 대상은 유지하고 오버레이만 일시 숨김
         foregroundIgnored_ = true;
@@ -525,6 +535,7 @@ void App::SetTarget(const TargetInfo& t) {
     ResetFrameGen();
     targetObserved_ = etw_->StartedAfterImageWatch(t.pid);
     tech_ = etw_->TechForPids(targetPidsSorted_.data(), targetPidsSorted_.size());
+    pclProbeUntil_ = pclNextProbe_ = 0; // 먼저 실행된 게임이면 바로 Reflex 확인 시작
     UpdateFrameGenProviders();
 
     tracker_.WatchTargetWindow(t.windowPid);
@@ -658,10 +669,13 @@ void App::OnDrain() {
                 etw_->SetAcceptDwm(!selector_.EverLockedApp());
                 etw_->SetAcceptKernel(selector_.Tier() >= 1); // DXGI/D3D9 로 잠기면 커널 이벤트 불필요
                 etw_->TrimProviders(selector_.Tier());          // 불필요한 Provider 는 아예 끈다
+                // 프로세스가 많아 PID 필터 없이 켰던 대상(브라우저 등)은 잠긴 PID 로 필터를 건다
+                const bool narrowed = selector_.Tier() == 0 &&
+                                      etw_->NarrowTargetFilter(selector_.Pid(), target_.pids.data(), target_.pids.size());
                 if (opt_.Status()) {
                     wchar_t line[256];
-                    swprintf_s(line, L">> 소스 잠금: %s @ PID %u (활성 Provider %d개)\n", KindName(selector_.Kind()),
-                               selector_.Pid(), etw_->EnabledCount());
+                    swprintf_s(line, L">> 소스 잠금: %s @ PID %u (활성 Provider %d개%s)\n", KindName(selector_.Kind()),
+                               selector_.Pid(), etw_->EnabledCount(), narrowed ? L", Provider PID 필터 적용" : L"");
                     ConsoleWrite(line);
                 }
             }
@@ -673,6 +687,10 @@ void App::OnDrain() {
                 if (heldCount_ < held_.size()) held_[heldCount_++] = chunk_[j];
             }
         }
+        // 대상이 DO_NOT_WAIT Present(실패할 수 있음)를 쓰면 Present 끝 이벤트도 받아 성공한 것만 센다
+        if (etw_->UpdatePresentStop() && opt_.Status())
+            ConsoleWrite(L">> 대상이 DO_NOT_WAIT Present 사용: Present 끝 이벤트(성공 여부) 구독 시작\n");
+
         std::sort(held_.begin(), held_.begin() + static_cast<ptrdiff_t>(heldCount_),
                   [](const FrameEvent& a, const FrameEvent& b) { return a.qpc < b.qpc; });
 
@@ -835,9 +853,23 @@ void App::UpdateFrameGenProviders() {
     if (!etw_ || !measuring_) return;
     // 생성 전 FPS·기술 이름을 볼 수 있는 설정일 때만 구독 (컴팩트 모드는 기술 이름을 그리지 않는다)
     const bool want = target_.valid && (cfg_.showBaseFps || (cfg_.showTech && !cfg_.compact));
-    // Reflex 마커는 프레임마다 여러 개라 이벤트가 많다: DLSS 프레임 생성 DLL 을 불러왔거나,
-    // 게임이 이 앱보다 먼저 실행돼 어떤 DLL 을 불러왔는지 모를 때만 받는다
-    const bool pcl = want && (!targetObserved_ || (tech_ & Tech::DlssFG) != 0);
+    // Reflex 마커는 프레임마다 여러 개(게임 안에서 기록됨)라 이벤트가 많다. 받는 경우:
+    //  - DLSS 프레임 생성 DLL 을 불러온 게임
+    //  - 이 앱보다 먼저 실행돼 어떤 DLL 을 불러왔는지 모르는 게임: 잠깐(kPclProbeSec) 받아 보고
+    //    Reflex 로 프레임 생성이 확인되면 계속, 아니면 끄고 kPclReprobeSec 뒤에 다시 확인
+    bool pcl = false;
+    if (want && (tech_ & Tech::DlssFG) != 0) {
+        pcl = true;
+    } else if (want && !targetObserved_) {
+        const uint64_t now = QpcNow(), freq = QpcFrequency();
+        const bool reflexFg = fg_.active && baseSource_ == BaseSource::Marker && markerOrigin_ == MarkerOrigin::ReflexPcl;
+        if (reflexFg) pclProbeUntil_ = now + static_cast<uint64_t>(kPclProbeSec * freq); // 쓰는 동안은 계속 받는다
+        if (now >= pclProbeUntil_ && now >= pclNextProbe_) {
+            pclProbeUntil_ = now + static_cast<uint64_t>(kPclProbeSec * freq);
+            pclNextProbe_ = pclProbeUntil_ + static_cast<uint64_t>(kPclReprobeSec * freq);
+        }
+        pcl = now < pclProbeUntil_;
+    }
     etw_->SetFrameGenProviders(want, pcl);
 }
 
@@ -873,10 +905,14 @@ void App::PrintStatus(uint64_t nowQpc) {
     QueryThreadCycleTime(GetCurrentThread(), &cyc);
     const ULONG64 dCyc = cyc - lastStatusCycles_;
     lastStatusCycles_ = cyc;
-    swprintf_s(line, L" | base=%s %s 1%%=%s fg=%s%d tech='%s' mk=%llu ft=%llu obs=%d prov=%d | ui=%lluK fgev=%u\n",
+    swprintf_s(line,
+               L" | base=%s %s 1%%=%s fg=%s%d tech='%s' mk=%llu ft=%llu obs=%d pcl=%d pre=%zu stop=%d prov=%d pf=%zu buf=%lu%s | ui=%lluK fgev=%u\n",
                bsrc, Pad3(baseSnap_.hasData, baseSnap_.fps).c_str(), Pad3(baseSnap_.low1Valid, baseSnap_.low1).c_str(),
                fg_.active ? L"x" : L"-", fg_.active ? fg_.multiplier : 0, TechLabel(tech_, fgTag_, fg_).c_str(),
-               st.markers, st.frameTypes, targetObserved_ ? 1 : 0, etw_->EnabledCount(), dCyc / 1000, foregroundEvents_);
+               st.markers, st.frameTypes, targetObserved_ ? 1 : 0, etw_->PclEnabled() ? 1 : 0,
+               etw_->PreexistingCount(), etw_->PresentStopEnabled() ? 1 : 0, etw_->EnabledCount(),
+               etw_->ProviderPidFilterCount(), st.etwBuffers, etw_->SharedBuffers() ? L"" : L"(코어별)", dCyc / 1000,
+               foregroundEvents_);
     out += line;
     ConsoleWrite(out);
 }

@@ -97,7 +97,7 @@
 | 생성 전 FPS — FSR FG · XeSS FG · AFMF | `Intel-PresentMon` PresentFrameType. 런타임이 Present마다 실제 / 생성 프레임을 표시합니다 (Intel PresentMon과 같은 방식). |
 | 생성 전 FPS — DLSS FG | NVIDIA Reflex 지연 마커 (PCL `PRESENT_START`, TraceLogging). DLSS FG는 Reflex가 필수라 항상 있습니다. |
 
-Reflex 마커는 프레임마다 여러 개라서, 게임이 DLSS 프레임 생성 DLL을 불러왔을 때(또는 LiteFpsCounter보다 먼저 실행돼 어떤 DLL을 불러왔는지 모를 때)만 받습니다.
+Reflex 마커는 게임이 프레임마다 여러 개 기록하는 이벤트라서, 게임이 DLSS 프레임 생성 DLL을 불러왔을 때만 받습니다. LiteFpsCounter보다 먼저 실행돼 어떤 DLL을 불러왔는지 모르는 게임은 5초 동안만 받아 보고, Reflex로 프레임 생성이 확인될 때만 계속 받습니다 (아니면 60초 뒤 다시 확인).
 
 </details>
 
@@ -181,14 +181,14 @@ px 값은 100% 배율(96 DPI) 기준이며 모니터 배율에 맞춰 자동으�
 
 ```mermaid
 flowchart LR
-    subgraph OS["Windows (커널 ETW 세션 · 대상 PID / 이벤트 ID 필터)"]
+    subgraph OS["Windows (ETW 세션 · 공용 버퍼 · 대상 PID / 이벤트 ID 필터)"]
         P1["DXGI · D3D9 · DxgKrnl · Dwm-Core<br/>Present 이벤트"]
         P2["Intel-PresentMon · Reflex PCL<br/>프레임 생성"]
         P3["Kernel-Process<br/>프로세스 시작 · DLL 로드"]
     end
 
     subgraph APP["LiteFpsCounter.exe"]
-        ETW["ETW 수신 스레드<br/>Present Start/Stop 짝 맞춤 · 무할당"]
+        ETW["ETW 수신 스레드<br/>Present 시작 이벤트 · 무할당"]
         RB["락프리 SPSC 링 버퍼<br/>16바이트 레코드"]
         TBL["프로세스별 업스케일러 표"]
         UI["UI 스레드 (250~1000 ms)<br/>드레인 → 소스 선택 → 시간순 정렬 → 통계"]
@@ -202,8 +202,9 @@ flowchart LR
     UI --> OVL
 ```
 
-- **측정** — Intel PresentMon과 같은 원리입니다. 게임 런타임(DXGI / D3D9)의 `Present` 이벤트 타임스탬프로 프레임 간격을 잽니다. 런타임 이벤트가 없는 Vulkan / OpenGL은 커널(DxgKrnl) Present, 그것도 없는 데스크톱 앱은 DWM 합성 프레임을 씁니다. 대상마다 소스 하나만 잠가 중복 집계하지 않고, 멀티 모니터에서는 대상 모니터의 DWM 프레임만 셉니다.
+- **측정** — Intel PresentMon과 같은 원리입니다. 게임 런타임(DXGI / D3D9)의 `Present` 이벤트 타임스탬프로 프레임 간격을 잽니다. 평소에는 Present 시작 이벤트만 받아 게임이 기록하는 이벤트가 프레임당 1개이고, 실패할 수 있는 `DO_NOT_WAIT` Present를 쓰는 게임에서만 끝 이벤트로 성공 여부를 확인합니다. 런타임 이벤트가 없는 Vulkan / OpenGL은 커널(DxgKrnl) Present, 그것도 없는 데스크톱 앱은 DWM 합성 프레임을 씁니다. 대상마다 소스 하나만 잠가 중복 집계하지 않고, 멀티 모니터에서는 대상 모니터의 DWM 프레임만 셉니다.
 - **대상** — 포그라운드 창의 프로세스 + 자식 프로세스 트리 (Chrome · Edge · Electron은 별도 GPU 프로세스가 그림). UWP는 `ApplicationFrameHost` 아래 실제 앱을 찾습니다. 작업 표시줄 · 시작 메뉴 등은 제외.
+- **이벤트 줄이기** — 대상 PID로 ETW 필터를 걸어 다른 앱은 Present 이벤트를 아예 만들지 않습니다. 필터는 PID 8개까지라 프로세스가 많은 브라우저 · Electron 앱은 처음엔 필터 없이 받다가, 화면을 그리는 프로세스를 찾는 즉시 그 PID로 필터를 겁니다. ETW 버퍼는 코어별이 아닌 공용 하나라 코어 수와 상관없이 커널 버퍼가 4개(32 KB)입니다.
 - **통계** — 실시간 FPS · 평균 프레임타임은 최근 1초, 1% / 0.1% Low는 최근 10초(최대 2,048 프레임)의 프레임타임을 느린 순으로 정렬해 누적 시간 상위 1% / 0.1% 구간의 평균으로 계산합니다. 샘플이 20 / 100개 미만이면 `--`.
 - **오버레이** — 텍스트 크기만 한 클릭스루 레이어드 창(`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOPMOST`). 전체 화면 투명 창이나 캡처 회피 플래그(`WDA_EXCLUDEFROMCAPTURE`)는 쓰지 않습니다. 창모드에서는 제목 표시줄을 피해 게임 화면 안에 붙고, 제목 / 탭 줄을 직접 그리는 브라우저는 그 줄 아래로 내립니다.
 - **그리기** — 문자마다 글자 · 외곽선 마스크를 한 번만 그려 캐시하고, 값이 바뀌면 합성만 합니다. 숫자는 가장 넓은 숫자 폭의 칸에 가운데 정렬해서 Segoe UI · Bahnschrift 같은 가변폭 글꼴에서도 값이 바뀔 때(`99` → `100` 포함) 흔들리지 않습니다.
@@ -231,6 +232,8 @@ flowchart LR
 `build\Release\`에 `LiteFpsCounter.exe`, `LiteFpsConfig.exe`, `lfc_tests.exe`(단위 테스트), `lfc_testapp.exe`(검증 렌더러)가 생깁니다.
 경로가 길어 `MAX_PATH`에 걸리면 `$env:LFC_BUILD_DIR = "C:\b"`처럼 짧은 빌드 폴더를 지정하세요.
 UI만 고칠 때는 `-DLFC_DEV_ALLOW_NO_ETW=ON`으로 빌드하면 관리자 권한(ETW) 없이 트레이 · 오버레이가 뜹니다.
+
+**실측 검증**: 관리자 PowerShell에서 `.\tests\e2e.ps1` 을 실행하면 검증 렌더러를 여러 모드(일반 · 스터터 · 점검용 Present · `DO_NOT_WAIT` · OpenGL · 프레임 생성 ×4 / ×2)로 띄우고 LiteFpsCounter 측정값과 비교합니다. push 마다 GitHub Actions(Windows)에서 빌드와 단위 테스트가, 코드가 바뀐 push 에서는 이 실측 검증까지 돌아갑니다 (최신 릴리즈와 초당 ETW 이벤트 수도 비교).
 
 <details>
 <summary><b>진단 옵션 · 프로젝트 구조</b></summary>

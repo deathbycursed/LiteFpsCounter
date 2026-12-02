@@ -38,44 +38,58 @@ constexpr const wchar_t* kIgnoredExes[] = {
     L"TextInputHost.exe",
 };
 
+// 프로세스 스냅샷. 실행 파일 이름은 한 문자열 풀에 이어 붙여 둔다
+// (항목마다 MAX_PATH 배열을 두면 프로세스 500개에 270 KB → 이 방식은 약 25 KB).
 struct ProcEntry {
     uint32_t pid;
     uint32_t ppid;
-    wchar_t exe[MAX_PATH];
+    uint32_t nameOff; // ProcList::names 안 위치 (NUL 로 끝남)
 };
 
-bool Snapshot(std::vector<ProcEntry>* out) {
-    out->clear();
+struct ProcList {
+    std::vector<ProcEntry> procs;
+    std::wstring names;
+    const wchar_t* Name(const ProcEntry& e) const { return names.c_str() + e.nameOff; }
+};
+
+bool Snapshot(ProcList* out, bool withNames) {
+    out->procs.clear();
+    out->names.clear();
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
     if (snap == INVALID_HANDLE_VALUE) return false;
+    out->procs.reserve(512);
+    if (withNames) out->names.reserve(512 * 20);
     PROCESSENTRY32W pe{};
     pe.dwSize = sizeof(pe);
     if (Process32FirstW(snap, &pe)) {
         do {
-            ProcEntry e{};
-            e.pid = pe.th32ProcessID;
-            e.ppid = pe.th32ParentProcessID;
-            wcscpy_s(e.exe, pe.szExeFile);
-            out->push_back(e);
+            ProcEntry e{pe.th32ProcessID, pe.th32ParentProcessID, 0};
+            if (withNames) {
+                e.nameOff = static_cast<uint32_t>(out->names.size());
+                out->names.append(pe.szExeFile);
+                out->names.push_back(L'\0');
+            }
+            out->procs.push_back(e);
         } while (Process32NextW(snap, &pe));
     }
     CloseHandle(snap);
+    if (!withNames) out->names.assign(1, L'\0'); // Name() 은 빈 문자열
     return true;
 }
 
-const ProcEntry* FindProc(const std::vector<ProcEntry>& procs, uint32_t pid) {
-    for (const auto& p : procs)
+const ProcEntry* FindProc(const ProcList& list, uint32_t pid) {
+    for (const auto& p : list.procs)
         if (p.pid == pid) return &p;
     return nullptr;
 }
 
-void BuildTree(const std::vector<ProcEntry>& procs, uint32_t root, std::vector<uint32_t>* out) {
+void BuildTree(const ProcList& list, uint32_t root, std::vector<uint32_t>* out) {
     constexpr size_t kMax = 128;
     out->clear();
     out->push_back(root);
     for (size_t i = 0; i < out->size() && out->size() < kMax; ++i) {
         const uint32_t parent = (*out)[i];
-        for (const auto& p : procs) {
+        for (const auto& p : list.procs) {
             if (p.ppid != parent || p.pid == parent || p.pid == 0) continue;
             if (std::find(out->begin(), out->end(), p.pid) != out->end()) continue;
             out->push_back(p.pid);
@@ -168,7 +182,7 @@ void CALLBACK TargetTracker::WinEventProc(HWINEVENTHOOK, DWORD event, HWND hwnd,
     }
 }
 
-ForegroundKind TargetTracker::Evaluate(HWND fg, TargetInfo* out) const {
+ForegroundKind TargetTracker::Evaluate(HWND fg, TargetInfo* out, const TargetInfo* current) const {
     *out = TargetInfo{};
     if (!fg || !IsWindow(fg)) return ForegroundKind::None;
     HWND root = GetAncestor(fg, GA_ROOT);
@@ -184,11 +198,18 @@ ForegroundKind TargetTracker::Evaluate(HWND fg, TargetInfo* out) const {
     for (const wchar_t* c : kIgnoredClasses)
         if (wcscmp(cls, c) == 0) return ForegroundKind::Ignored;
 
-    std::vector<ProcEntry> procs;
-    procs.reserve(512);
-    Snapshot(&procs);
+    // 같은 프로세스의 창으로 돌아옴 (Alt+Tab 복귀 등): 이미 대상으로 판정한 프로세스이므로 스냅샷 생략.
+    // UWP 는 여러 앱이 ApplicationFrameHost 하나를 같이 쓰므로(창 PID ≠ 렌더링 PID) 제외한다.
+    if (current && current->valid && current->windowPid == windowPid && current->pid == windowPid) {
+        *out = *current;
+        out->hwnd = root;
+        return ForegroundKind::Target;
+    }
+
+    ProcList procs;
+    Snapshot(&procs, true);
     const ProcEntry* wp = FindProc(procs, windowPid);
-    const wchar_t* windowExe = wp ? wp->exe : L"";
+    const wchar_t* windowExe = wp ? procs.Name(*wp) : L"";
     for (const wchar_t* e : kIgnoredExes)
         if (_wcsicmp(windowExe, e) == 0) return ForegroundKind::Ignored;
 
@@ -202,13 +223,13 @@ ForegroundKind TargetTracker::Evaluate(HWND fg, TargetInfo* out) const {
     const ProcEntry* rp = FindProc(procs, renderPid);
     if (rp) {
         for (const wchar_t* e : kIgnoredExes)
-            if (_wcsicmp(rp->exe, e) == 0) return ForegroundKind::Ignored;
+            if (_wcsicmp(procs.Name(*rp), e) == 0) return ForegroundKind::Ignored;
     }
 
     out->hwnd = root;
     out->windowPid = windowPid;
     out->pid = renderPid;
-    out->exeName = rp ? rp->exe : (wp ? wp->exe : L"?");
+    out->exeName = rp ? procs.Name(*rp) : (wp ? windowExe : L"?");
     BuildTree(procs, renderPid, &out->pids);
     out->valid = true;
     return ForegroundKind::Target;
@@ -249,14 +270,13 @@ ForegroundKind TargetTracker::EvaluatePid(uint32_t pid, TargetInfo* out) const {
         *out = TargetInfo{};
         return ForegroundKind::None;
     }
-    return Evaluate(s.best, out);
+    return Evaluate(s.best, out, nullptr);
 }
 
 void TargetTracker::RefreshProcessTree(TargetInfo* info) {
     if (!info->valid) return;
-    std::vector<ProcEntry> procs;
-    procs.reserve(512);
-    if (!Snapshot(&procs)) return;
+    ProcList procs;
+    if (!Snapshot(&procs, false)) return; // 트리에는 이름이 필요 없다
     BuildTree(procs, info->pid, &info->pids);
 }
 

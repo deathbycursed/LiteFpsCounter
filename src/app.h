@@ -20,6 +20,7 @@ struct AppOptions {
     uint32_t exitAfterSec = 0; // 진단: N초 후 정상 종료
     uint32_t targetPid = 0;    // 진단: 포그라운드 대신 이 PID 의 창을 측정 대상으로 고정
     bool quietStart = false;   // --autostart: 로그온 자동 실행 시 시작 알림 생략
+    bool perCpuBuffers = false; // 진단: 공용 버퍼 대신 코어별 ETW 버퍼 (비교용)
     bool Status() const { return cli || !logPath.empty(); }
 };
 
@@ -78,6 +79,7 @@ private:
     bool EnsureCom();
     void ScheduleTrim();
     void UpdateDwmTargetHz();
+    HMONITOR hzMonitor_ = nullptr; // UpdateDwmTargetHz 가 마지막으로 주사율을 읽은 모니터
 
     // 프레임 생성 / 업스케일러
     void ResetFrameGen();
@@ -136,6 +138,8 @@ private:
     FrameGenState fg_;
     uint32_t tech_ = 0;           // 대상이 불러온 업스케일·프레임 생성 DLL (Tech::)
     bool targetObserved_ = false; // 대상이 DLL 감시 시작 후 실행됨 (= DLL 정보가 완전함)
+    uint64_t pclProbeUntil_ = 0;  // 먼저 실행된 게임: 이 시각(QPC)까지 Reflex 마커를 받아 프레임 생성 확인
+    uint64_t pclNextProbe_ = 0;   // 다음 확인 시작 시각
 
     HICON trayIconOn_ = nullptr;
     HICON trayIconOff_ = nullptr;

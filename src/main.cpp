@@ -30,18 +30,20 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
         else if (_wcsicmp(argv[i], L"--exit-after") == 0 && hasValue) opt.exitAfterSec = wcstoul(argv[++i], nullptr, 10);
         else if (_wcsicmp(argv[i], L"--target-pid") == 0 && hasValue) opt.targetPid = wcstoul(argv[++i], nullptr, 10);
         else if (_wcsicmp(argv[i], L"--autostart") == 0) opt.quietStart = true;
+        else if (_wcsicmp(argv[i], L"--per-cpu-buffers") == 0) opt.perCpuBuffers = true;
     }
     if (argv) LocalFree(argv);
 
     if (help) {
         lfc::ConsoleOpen();
-        lfc::ConsoleWrite(L"LiteFpsCounter 0.3.1\n"
+        lfc::ConsoleWrite(L"LiteFpsCounter 0.3.2\n"
                           L"  (옵션 없음)      트레이 상주 + 오버레이\n"
                           L"  --cli            콘솔 진단 출력 함께 실행\n"
                           L"  --list-events    해석된 ETW Provider / 이벤트 ID 출력\n"
                           L"  --log <파일>     진단 출력을 UTF-8 파일로도 기록\n"
                           L"  --exit-after <초>  지정 시간 후 정상 종료 (진단)\n"
-                          L"  --target-pid <PID> 포그라운드 대신 해당 PID 의 창을 측정 (진단)\n");
+                          L"  --target-pid <PID> 포그라운드 대신 해당 PID 의 창을 측정 (진단)\n"
+                          L"  --per-cpu-buffers  공용 대신 코어별 ETW 버퍼로 실행 (진단·비교용)\n");
         lfc::ConsoleWaitKey();
         return 0;
     }

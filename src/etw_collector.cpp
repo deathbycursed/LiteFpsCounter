@@ -2,6 +2,7 @@
 #include "framegen.h"
 
 #include <tdh.h>
+#include <tlhelp32.h>
 
 #include <algorithm>
 #include <cstring>
@@ -32,6 +33,10 @@ constexpr UCHAR kOpStart = 1;  // win:Start
 constexpr UCHAR kOpStop = 2;   // win:Stop
 
 constexpr uint32_t kDxgiPresentTest = 0x00000001; // DXGI_PRESENT_TEST: 화면에 표시되지 않는 점검용 Present
+// Present 가 실패할 수 있는 경우 (대기열이 차면 기다리지 않고 WAS_STILL_DRAWING 을 돌려준다).
+// 이 플래그가 없으면 Present 는 사실상 실패하지 않으므로 시작 이벤트만으로 프레임을 센다
+constexpr uint32_t kDxgiPresentDoNotWait = 0x00000008; // DXGI_PRESENT_DO_NOT_WAIT
+constexpr uint32_t kD3d9PresentDoNotWait = 0x00000001; // D3DPRESENT_DONOTWAIT
 
 // DxgKrnl의 Performance 채널 키워드는 일부 Windows 버전에서 성능 부작용이 있어 제외한다
 // (Intel PresentMon과 동일한 우회책).
@@ -318,11 +323,16 @@ bool EtwCollector::Start(std::wstring* error) {
     dwmFilter_.SetFrequency(QpcFrequency());
 
     ULONG st = ERROR_SUCCESS;
-    for (int attempt = 0; attempt < 2; ++attempt) {
+    // 코어별 버퍼 대신 공용 버퍼 하나 (EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING): 초당 수백 개 수준이라 경합이 없고,
+    // 코어 수만큼 버퍼를 잡지 않으며, Flush 때 Consumer 로 넘어오는 버퍼도 하나다 (이벤트도 시간순으로 온다).
+    // 이 모드로 세션을 못 만들면 코어별 버퍼로 다시 시작한다.
+    bool shared = !perCpuBuffers_;
+    for (int attempt = 0; attempt < 3; ++attempt) {
         PrepareProps(propsBuf_);
         auto* p = reinterpret_cast<EVENT_TRACE_PROPERTIES*>(propsBuf_.data());
+        if (shared) p->LogFileMode |= EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING;
         p->BufferSize = 8;       // KB. 저빈도 이벤트만 받으므로 작은 버퍼로 커널·Consumer 메모리 절감
-        p->MinimumBuffers = 4;   // (ETW 가 CPU 수에 맞춰 자동 상향)
+        p->MinimumBuffers = 4;   // (코어별 버퍼면 ETW 가 CPU 수에 맞춰 자동 상향)
         p->MaximumBuffers = 64;
         p->FlushTimer = 1;       // 초. 추가로 매 갱신 주기마다 명시적으로 Flush 한다.
         st = StartTraceW(&session_, kSessionName, p);
@@ -330,8 +340,15 @@ bool EtwCollector::Start(std::wstring* error) {
             StopSessionByName();
             continue;
         }
+        if (st != ERROR_SUCCESS && st != ERROR_ACCESS_DENIED && shared) {
+            enableLog_ += L"공용 ETW 버퍼로 세션을 만들지 못해 코어별 버퍼로 다시 시작합니다.\n";
+            shared = false;
+            continue;
+        }
         break;
     }
+    sharedBuffers_ = st == ERROR_SUCCESS && shared;
+    if (st == ERROR_SUCCESS) enableLog_ += sharedBuffers_ ? L"ETW 버퍼: 공용\n" : L"ETW 버퍼: 코어별\n";
     if (st != ERROR_SUCCESS) {
         session_ = 0;
         if (error) {
@@ -353,6 +370,9 @@ bool EtwCollector::Start(std::wstring* error) {
     // 프로세스 DLL 감시는 측정 일시정지 중에도 켜 둔다 (게임 시작 시 불러오는 DLL 을 놓치지 않도록.
     // 프로세스 시작·종료와 DLL 로드 때만 생기는 드문 이벤트). PCL / Intel-PresentMon 은 대상별로 켠다.
     enabled_[kKproc] = EnableProvider(Plan(kKproc), nullptr, 0, true);
+    // DLL 감시를 켠 다음에 스냅샷: 그 사이에 시작한 프로세스는 스냅샷에도 들고 시작 이벤트도 오는데,
+    // 시작 이벤트가 오면 Consumer 가 목록에서 지우므로 "감시 뒤에 시작"으로 바르게 판정된다
+    if (enabled_[kKproc]) SnapshotPreexisting();
     if (enabled == 0) {
         if (error) *error = L"ETW Provider를 하나도 활성화하지 못했습니다.\n" + enableLog_;
         Stop();
@@ -397,15 +417,27 @@ const ProviderPlan& EtwCollector::Plan(int i) const {
     }
 }
 
+bool EtwCollector::IsPresentStopId(USHORT id) const {
+    const EventIdMap& m = providers_.ids;
+    return id == m.dxgiPresentStop || id == m.dxgiMpoStop || id == m.d3d9PresentStop;
+}
+
 bool EtwCollector::EnableProvider(const ProviderPlan& plan, const uint32_t* pids, size_t pidCount, bool log) {
-    // EVENT_FILTER_TYPE_EVENT_ID: 필요한 이벤트 ID만 세션으로 전달 (Windows 8.1+). ID 목록이 없으면(TraceLogging) PID 필터만
-    const size_t count = std::min<size_t>(plan.eventIds.size(), MAX_EVENT_FILTER_EVENT_ID_COUNT);
-    const bool idFilter = count > 0;
+    // EVENT_FILTER_TYPE_EVENT_ID: 필요한 이벤트 ID만 세션으로 전달 (Windows 8.1+). ID 목록이 없으면(TraceLogging) PID 필터만.
+    // DXGI / D3D9 Present 끝 이벤트는 대상이 DO_NOT_WAIT Present 를 쓸 때만 받는다 (UpdatePresentStop)
+    const bool presentProvider = &plan == &providers_.dxgi || &plan == &providers_.d3d9;
+    const bool skipStop = presentProvider && !presentStop_.load(std::memory_order_relaxed);
     BYTE idBuf[offsetof(EVENT_FILTER_EVENT_ID, Events) + sizeof(USHORT) * MAX_EVENT_FILTER_EVENT_ID_COUNT]{};
     auto* f = reinterpret_cast<EVENT_FILTER_EVENT_ID*>(idBuf);
     f->FilterIn = TRUE;
+    size_t count = 0;
+    for (USHORT id : plan.eventIds) {
+        if (count == MAX_EVENT_FILTER_EVENT_ID_COUNT) break;
+        if (skipStop && IsPresentStopId(id)) continue;
+        f->Events[count++] = id;
+    }
     f->Count = static_cast<USHORT>(count);
-    for (size_t i = 0; i < count; ++i) f->Events[i] = plan.eventIds[i];
+    const bool idFilter = count > 0;
 
     // EVENT_FILTER_TYPE_PID: 사용자 모드 Provider 는 대상 프로세스 안에서 걸러져, 다른 프로세스
     // (백그라운드 게임·브라우저 등)의 이벤트가 아예 기록·전달되지 않는다 (최대 8개 PID).
@@ -472,6 +504,9 @@ void EtwCollector::EnableForTarget(int i) {
 
 bool EtwCollector::ConfigureTarget(const uint32_t* pids, size_t count) {
     if (session_ == 0) return false;
+    // 새 대상은 Present 시작 이벤트만으로 시작한다 (DO_NOT_WAIT 를 쓰면 UpdatePresentStop 이 끝 이벤트를 켠다)
+    presentStop_.store(false, std::memory_order_relaxed);
+    sawDoNotWait_.store(false, std::memory_order_relaxed);
     // PID 가 8개를 넘으면(브라우저 등) Provider 측 필터를 쓰지 않고 콜백에서 거른다
     const bool usePidFilter = count > 0 && count <= MAX_EVENT_FILTER_PID_COUNT;
     filterPidCount_ = usePidFilter ? count : 0;
@@ -504,6 +539,33 @@ void EtwCollector::SetFrameGenProviders(bool ipm, bool pcl) {
     }
 }
 
+bool EtwCollector::NarrowTargetFilter(uint32_t lockedPid, const uint32_t* pids, size_t count) {
+    // 이미 PID 필터가 걸려 있으면(대상 프로세스 8개 이하) 할 일이 없다
+    if (session_ == 0 || filterPidCount_ != 0 || lockedPid == 0) return false;
+    // 잠긴 PID 를 맨 앞에, 나머지는 트리 순서대로 8개까지. 같은 Tier 의 다른 PID 로 갈아타는 경우는
+    // 이 안에서만 가능해지지만, 화면 프레임을 내는 프로세스는 잠긴 PID 하나라 측정에는 영향이 없다
+    size_t n = 0;
+    filterPids_[n++] = lockedPid;
+    for (size_t k = 0; k < count && n < MAX_EVENT_FILTER_PID_COUNT; ++k)
+        if (pids[k] != 0 && pids[k] != lockedPid) filterPids_[n++] = pids[k];
+    filterPidCount_ = n;
+    EnableForTarget(kDxgi);
+    EnableForTarget(kD3d9);
+    if (wantIpm_) EnableForTarget(kIpm);
+    if (wantPcl_) EnableForTarget(kPcl);
+    return true;
+}
+
+bool EtwCollector::UpdatePresentStop() {
+    if (presentStop_.load(std::memory_order_relaxed) || !sawDoNotWait_.load(std::memory_order_acquire)) return false;
+    presentStop_.store(true, std::memory_order_release); // 이후 DO_NOT_WAIT Present 는 끝 이벤트로 성공을 확인한다
+    if (session_ != 0) {
+        EnableForTarget(kDxgi);
+        EnableForTarget(kD3d9);
+    }
+    return true;
+}
+
 void EtwCollector::TrimProviders(int lockedTier) {
     // 런타임 Present(DXGI/D3D9)로 잠기면 커널·DWM 이벤트가 필요 없고, DxgKrnl 로 잠기면 DWM 이 필요 없다.
     // (더 높은 Tier 로의 승격을 위해 DXGI/D3D9 는 계속 켜 둔다)
@@ -526,14 +588,55 @@ uint32_t EtwCollector::TechForPids(const uint32_t* sortedPids, size_t count) con
     return TechFromDllMask(mask);
 }
 
+void EtwCollector::SnapshotPreexisting() {
+    for (auto& s : preexisting_) s.store(0, std::memory_order_relaxed);
+    preCount_ = 0;
+    preOverflow_ = false;
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap == INVALID_HANDLE_VALUE) {
+        preOverflow_ = true; // 목록을 모르면 예비 판단(순환 기록)을 쓴다
+        return;
+    }
+    PROCESSENTRY32W pe{};
+    pe.dwSize = sizeof(pe);
+    if (Process32FirstW(snap, &pe)) {
+        do {
+            if (pe.th32ProcessID == 0) continue;
+            if (preCount_ == kPreSlots) {
+                preOverflow_ = true;
+                break;
+            }
+            preexisting_[preCount_++].store(pe.th32ProcessID, std::memory_order_relaxed);
+        } while (Process32NextW(snap, &pe));
+    }
+    CloseHandle(snap);
+    std::atomic_thread_fence(std::memory_order_release); // Consumer 시작 전에 채워 둔다
+}
+
+void EtwCollector::ForgetPreexisting(uint32_t pid) noexcept {
+    for (size_t i = 0; i < preCount_; ++i)
+        if (preexisting_[i].load(std::memory_order_relaxed) == pid) preexisting_[i].store(0, std::memory_order_release);
+}
+
 bool EtwCollector::StartedAfterImageWatch(uint32_t pid) const {
-    // 프로세스 핸들을 열지 않고, 감시 시작 후 본 ProcessStart 이벤트 기록(최근 512개)으로만 판단한다.
-    // 살아 있는 PID 는 재사용될 수 없으므로 기록에 있으면 그 프로세스는 감시 시작 뒤에 실행된 것이다.
-    // 오래돼서 기록에서 밀려나면 "모름"으로 보고 Reflex 마커를 받는 쪽(안전한 쪽)으로 동작한다.
+    // 프로세스 핸들을 열지 않는다. 감시 시작 때 있던 프로세스 목록에 없으면 감시 뒤에 시작한 것이다.
+    // (그 PID 의 옛 프로세스가 끝나고 PID 가 재사용됐다면 종료·시작 이벤트로 이미 목록에서 빠졌다.
+    //  이벤트가 아직 안 왔으면 "모름" = Reflex 마커를 받는 안전한 쪽으로 판단하고, 매 주기 다시 본다)
     if (!enabled_[kKproc] || pid == 0) return false;
+    for (size_t i = 0; i < preCount_; ++i)
+        if (preexisting_[i].load(std::memory_order_acquire) == pid) return false;
+    if (!preOverflow_) return true;
+    // 프로세스가 너무 많아 목록이 넘쳤으면: 감시 시작 후 본 시작 이벤트 기록(최근 512개)에 있을 때만 확실하다
     for (const auto& s : started_)
         if (s.load(std::memory_order_acquire) == pid) return true;
     return false;
+}
+
+size_t EtwCollector::PreexistingCount() const {
+    size_t n = 0;
+    for (size_t i = 0; i < preCount_; ++i)
+        if (preexisting_[i].load(std::memory_order_relaxed) != 0) ++n;
+    return n;
 }
 
 int EtwCollector::EnabledCount() const {
@@ -586,6 +689,7 @@ EtwCollector::Stats EtwCollector::GetStats() {
         if (ControlTraceW(session_, nullptr, p, EVENT_TRACE_CONTROL_QUERY) == ERROR_SUCCESS) {
             s.etwEventsLost = p->EventsLost;
             s.etwBuffersLost = p->RealTimeBuffersLost;
+            s.etwBuffers = p->NumberOfBuffers;
         }
     }
     return s;
@@ -666,20 +770,28 @@ void EtwCollector::HandleEvent(const EVENT_RECORD* rec) noexcept {
         if (id == ids.dxgiPresentStart || id == ids.dxgiMpoStart) {
             if (!PidMatches(pid)) return;
             PendingPresent& slot = dxgiPending_[PendingSlot(tid)];
+            if (slot.tid == tid) slot.tid = 0; // 끝 이벤트를 못 받은 이전 Present 는 버린다
             uint32_t flags = 0;
-            if (ReadAt(rec, PointerSize(rec), &flags) && (flags & kDxgiPresentTest)) {
-                if (slot.tid == tid) slot.tid = 0; // 점검용 Present는 프레임이 아니다
-                return;
-            }
-            slot.tid = tid;
-            slot.qpc = ts;
+            ReadAt(rec, PointerSize(rec), &flags);
+            if (flags & kDxgiPresentTest) return; // 점검용 Present는 프레임이 아니다
             // 같은 스레드가 Present 직전에 남긴 Intel-PresentMon 프레임 종류 (실제/생성 프레임)
-            slot.frameType = FrameTypeTag::None;
+            uint8_t frameType = FrameTypeTag::None;
             PendingFrameType& ft = frameTypePending_[PendingSlot(tid)];
             if (ft.tid == tid) {
-                slot.frameType = ft.type;
+                frameType = ft.type;
                 ft.tid = 0;
             }
+            if (flags & kDxgiPresentDoNotWait) {
+                sawDoNotWait_.store(true, std::memory_order_release);
+                if (presentStop_.load(std::memory_order_acquire)) {
+                    // 실패할 수 있는 Present: 끝 이벤트에서 성공을 확인하고 센다
+                    slot.tid = tid;
+                    slot.qpc = ts;
+                    slot.frameType = frameType;
+                    return;
+                }
+            }
+            Push(ts, pid, FrameKind::Dxgi, frameType);
         } else if (id == ids.dxgiPresentStop || id == ids.dxgiMpoStop) {
             PendingPresent& slot = dxgiPending_[PendingSlot(tid)];
             if (slot.tid != tid) return;
@@ -717,8 +829,18 @@ void EtwCollector::HandleEvent(const EVENT_RECORD* rec) noexcept {
         if (id == ids.d3d9PresentStart) {
             if (!PidMatches(pid)) return;
             PendingPresent& slot = d3d9Pending_[PendingSlot(tid)];
-            slot.tid = tid;
-            slot.qpc = ts;
+            if (slot.tid == tid) slot.tid = 0;
+            uint32_t flags = 0;
+            ReadAt(rec, PointerSize(rec), &flags); // Present_Start: pSwapchain, Flags
+            if (flags & kD3d9PresentDoNotWait) {
+                sawDoNotWait_.store(true, std::memory_order_release);
+                if (presentStop_.load(std::memory_order_acquire)) {
+                    slot.tid = tid;
+                    slot.qpc = ts;
+                    return;
+                }
+            }
+            Push(ts, pid, FrameKind::D3d9);
         } else if (id == ids.d3d9PresentStop) {
             PendingPresent& slot = d3d9Pending_[PendingSlot(tid)];
             if (slot.tid != tid) return;
@@ -779,6 +901,7 @@ void EtwCollector::HandleKernelProcess(const EVENT_RECORD* rec) noexcept {
         uint32_t pid = 0;
         if (!ReadAt(rec, 0, &pid) || pid == 0) return;
         TechClear(pid);
+        ForgetPreexisting(pid); // 감시 전부터 있던 그 프로세스는 끝났다 (시작 = 옛 프로세스가 끝나고 PID 재사용)
         if (id == kKprocStart) {
             started_[startedNext_].store(pid, std::memory_order_release);
             startedNext_ = (startedNext_ + 1) % kStartedSlots;

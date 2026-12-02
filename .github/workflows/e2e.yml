@@ -1,8 +1,11 @@
-# 실측 검증 (수동 실행): Windows 러너에서 검증 렌더러를 띄우고 LiteFpsCounter 측정값과 비교한다.
+# 실측 검증: Windows 러너에서 검증 렌더러를 띄우고 LiteFpsCounter 측정값과 비교한다.
 # 러너에 GPU 가 없으면 Microsoft Basic Render Driver(소프트웨어)로 그린다.
 name: E2E
 
 on:
+  push:
+    branches: ["**"]
+    paths: ["src/**", "tests/**", "CMakeLists.txt", ".github/workflows/e2e.yml"]
   workflow_dispatch:
 
 permissions:

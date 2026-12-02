@@ -52,34 +52,50 @@ foreach ($s in $scenarios) {
     $p.WaitForExit()
 
     $ok = $true
+    $warn = $false
     $note = ""
     $ref = if (Test-Path $res) { Get-Content $res -Raw } else { "" }
     $lines = if (Test-Path $log) { @(Get-Content $log | Where-Object { $_ -match '^\[\d\d:\d\d:\d\d\]' }) } else { @() }
     $refFps = if ($ref -match 'last1s_fps=([\d.]+)') { [double]$Matches[1] } else { -1 }
     $last = if ($lines.Count) { $lines[-1] } else { "" }
     $gotFps = if ($last -match 'FPS\s+(\d+)') { [int]$Matches[1] } else { -1 }
+    # 초당 ETW 콜백 수 (처음·마지막 측정 줄의 cb 차이 / 시간 차이): 이벤트 구독 비용 비교용
+    $cbRate = -1
+    if ($lines.Count -ge 2 -and $lines[0] -match '^\[(\d\d):(\d\d):(\d\d)\].*cb=(\d+)') {
+        $t0 = [int]$Matches[1] * 3600 + [int]$Matches[2] * 60 + [int]$Matches[3]; $c0 = [double]$Matches[4]
+        if ($last -match '^\[(\d\d):(\d\d):(\d\d)\].*cb=(\d+)') {
+            $t1 = [int]$Matches[1] * 3600 + [int]$Matches[2] * 60 + [int]$Matches[3]
+            if ($t1 -gt $t0) { $cbRate = [Math]::Round(([double]$Matches[4] - $c0) / ($t1 - $t0)) }
+        }
+    }
     if ($refFps -le 0 -or $gotFps -lt 0) {
         $ok = $false
         $note = if ($refFps -le 0) { "렌더러 결과 없음" } else { "LiteFpsCounter 측정 줄 없음" }
     } else {
         $err = [Math]::Abs($gotFps - $refFps) / $refFps
-        if ($err -gt 0.03) { $ok = $false; $note = "FPS 차이 {0:P1}" -f $err }
+        if ($err -gt 0.03) {
+            if ($last -match 'src=DWM\b') {
+                # Present 이벤트가 없어 DWM 합성 기준으로 대체 측정한 경우 (GPU 없는 러너의 소프트웨어 OpenGL 등).
+                # 대체 측정은 정확도 보장 대상이 아니므로 실패로 세지 않고 표시만 한다
+                $warn = $true; $note = "FPS 차이 {0:P1}, DWM 대체 측정" -f $err
+            } else { $ok = $false; $note = "FPS 차이 {0:P1}" -f $err }
+        }
     }
     if ($s.ExpectStop -and $last -notmatch 'stop=1') { $ok = $false; $note += " Present 끝 이벤트 구독 안 됨" }
     if ($s.FgMul) {
         if ($last -notmatch "fg=x$($s.FgMul)") { $ok = $false; $note += " 프레임 생성 x$($s.FgMul) 미검출" }
     }
-    if ($ref -match 'dnw_fails=(\d+)') { $note += " (DO_NOT_WAIT 실패 재시도 $($Matches[1])회)" }
-    if (-not $ok) {
-        $failed++
+    if ($s.ExpectStop -and $ref -match 'dnw_fails=(\d+)') { $note += " (DO_NOT_WAIT 실패 재시도 $($Matches[1])회)" }
+    if (-not $ok -or $warn) {
+        if (-not $ok) { $failed++ }
         $dumps += "--- $($s.Name): $($ref.Trim())"
         $dumps += @($lines | Select-Object -Last 3)
     }
-    $rows += [pscustomobject]@{ 시나리오 = $s.Name; 렌더러 = $refFps; LiteFpsCounter = $gotFps; 결과 = $(if ($ok) { "OK" } else { "FAIL" }); 비고 = $note.Trim() }
+    $rows += [pscustomobject]@{ 시나리오 = $s.Name; 렌더러 = $refFps; LiteFpsCounter = $gotFps; "콜백/s" = $cbRate; 결과 = $(if (-not $ok) { "FAIL" } elseif ($warn) { "주의" } else { "OK" }); 비고 = $note.Trim() }
 }
 Write-Host "LiteFpsCounter: $lfc"
 $rows | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
-if ($dumps.Count) { Write-Host "실패 시나리오의 렌더러 결과와 마지막 측정 줄:"; $dumps | ForEach-Object { Write-Host $_ } }
+if ($dumps.Count) { Write-Host "실패·주의 시나리오의 렌더러 결과와 마지막 측정 줄:"; $dumps | ForEach-Object { Write-Host $_ } }
 Write-Host "로그: $Out"
 if ($failed) { Write-Host "$failed 개 실패"; exit 1 }
 Write-Host "모두 통과"

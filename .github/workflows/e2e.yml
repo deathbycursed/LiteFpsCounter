@@ -44,6 +44,8 @@ jobs:
           Expand-Archive $z.FullName base\x
           $exe = (Get-ChildItem base\x -Recurse -Filter LiteFpsCounter.exe | Select-Object -First 1).FullName
           .\tests\e2e.ps1 -Bin build\Release -Lfc $exe -Fps 30 -Out e2e-base -Only d3d11,gl
+          # 같은 조건에서 이번 빌드를 바로 다시 잰다 (콜백/s 를 나란히 비교)
+          .\tests\e2e.ps1 -Bin build\Release -Fps 30 -Out e2e-cur -Only d3d11,gl
 
       - uses: actions/upload-artifact@v4
         if: always()
@@ -52,3 +54,4 @@ jobs:
           path: |
             e2e-logs
             e2e-base
+            e2e-cur

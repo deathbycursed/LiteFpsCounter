@@ -243,6 +243,7 @@ bool App::Init(std::wstring* error) {
     held_.resize(EtwCollector::kRingCapacity);   // 64 KB
 
     etw_ = std::make_unique<EtwCollector>();
+    etw_->SetPerCpuBuffers(opt_.perCpuBuffers);
     if (!etw_->Start(error)) {
 #ifdef LFC_DEV_ALLOW_NO_ETW
         // 개발용 빌드: 관리자 권한 없이 UI/오버레이 동작만 확인
@@ -668,10 +669,13 @@ void App::OnDrain() {
                 etw_->SetAcceptDwm(!selector_.EverLockedApp());
                 etw_->SetAcceptKernel(selector_.Tier() >= 1); // DXGI/D3D9 로 잠기면 커널 이벤트 불필요
                 etw_->TrimProviders(selector_.Tier());          // 불필요한 Provider 는 아예 끈다
+                // 프로세스가 많아 PID 필터 없이 켰던 대상(브라우저 등)은 잠긴 PID 로 필터를 건다
+                const bool narrowed = selector_.Tier() == 0 &&
+                                      etw_->NarrowTargetFilter(selector_.Pid(), target_.pids.data(), target_.pids.size());
                 if (opt_.Status()) {
                     wchar_t line[256];
-                    swprintf_s(line, L">> 소스 잠금: %s @ PID %u (활성 Provider %d개)\n", KindName(selector_.Kind()),
-                               selector_.Pid(), etw_->EnabledCount());
+                    swprintf_s(line, L">> 소스 잠금: %s @ PID %u (활성 Provider %d개%s)\n", KindName(selector_.Kind()),
+                               selector_.Pid(), etw_->EnabledCount(), narrowed ? L", Provider PID 필터 적용" : L"");
                     ConsoleWrite(line);
                 }
             }
@@ -902,11 +906,12 @@ void App::PrintStatus(uint64_t nowQpc) {
     const ULONG64 dCyc = cyc - lastStatusCycles_;
     lastStatusCycles_ = cyc;
     swprintf_s(line,
-               L" | base=%s %s 1%%=%s fg=%s%d tech='%s' mk=%llu ft=%llu obs=%d pcl=%d pre=%zu stop=%d prov=%d | ui=%lluK fgev=%u\n",
+               L" | base=%s %s 1%%=%s fg=%s%d tech='%s' mk=%llu ft=%llu obs=%d pcl=%d pre=%zu stop=%d prov=%d pf=%zu buf=%lu%s | ui=%lluK fgev=%u\n",
                bsrc, Pad3(baseSnap_.hasData, baseSnap_.fps).c_str(), Pad3(baseSnap_.low1Valid, baseSnap_.low1).c_str(),
                fg_.active ? L"x" : L"-", fg_.active ? fg_.multiplier : 0, TechLabel(tech_, fgTag_, fg_).c_str(),
                st.markers, st.frameTypes, targetObserved_ ? 1 : 0, etw_->PclEnabled() ? 1 : 0,
-               etw_->PreexistingCount(), etw_->PresentStopEnabled() ? 1 : 0, etw_->EnabledCount(), dCyc / 1000,
+               etw_->PreexistingCount(), etw_->PresentStopEnabled() ? 1 : 0, etw_->EnabledCount(),
+               etw_->ProviderPidFilterCount(), st.etwBuffers, etw_->SharedBuffers() ? L"" : L"(코어별)", dCyc / 1000,
                foregroundEvents_);
     out += line;
     ConsoleWrite(out);

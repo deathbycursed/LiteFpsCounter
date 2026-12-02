@@ -323,11 +323,16 @@ bool EtwCollector::Start(std::wstring* error) {
     dwmFilter_.SetFrequency(QpcFrequency());
 
     ULONG st = ERROR_SUCCESS;
-    for (int attempt = 0; attempt < 2; ++attempt) {
+    // 코어별 버퍼 대신 공용 버퍼 하나 (EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING): 초당 수백 개 수준이라 경합이 없고,
+    // 코어 수만큼 버퍼를 잡지 않으며, Flush 때 Consumer 로 넘어오는 버퍼도 하나다 (이벤트도 시간순으로 온다).
+    // 이 모드로 세션을 못 만들면 코어별 버퍼로 다시 시작한다.
+    bool shared = !perCpuBuffers_;
+    for (int attempt = 0; attempt < 3; ++attempt) {
         PrepareProps(propsBuf_);
         auto* p = reinterpret_cast<EVENT_TRACE_PROPERTIES*>(propsBuf_.data());
+        if (shared) p->LogFileMode |= EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING;
         p->BufferSize = 8;       // KB. 저빈도 이벤트만 받으므로 작은 버퍼로 커널·Consumer 메모리 절감
-        p->MinimumBuffers = 4;   // (ETW 가 CPU 수에 맞춰 자동 상향)
+        p->MinimumBuffers = 4;   // (코어별 버퍼면 ETW 가 CPU 수에 맞춰 자동 상향)
         p->MaximumBuffers = 64;
         p->FlushTimer = 1;       // 초. 추가로 매 갱신 주기마다 명시적으로 Flush 한다.
         st = StartTraceW(&session_, kSessionName, p);
@@ -335,8 +340,15 @@ bool EtwCollector::Start(std::wstring* error) {
             StopSessionByName();
             continue;
         }
+        if (st != ERROR_SUCCESS && st != ERROR_ACCESS_DENIED && shared) {
+            enableLog_ += L"공용 ETW 버퍼로 세션을 만들지 못해 코어별 버퍼로 다시 시작합니다.\n";
+            shared = false;
+            continue;
+        }
         break;
     }
+    sharedBuffers_ = st == ERROR_SUCCESS && shared;
+    if (st == ERROR_SUCCESS) enableLog_ += sharedBuffers_ ? L"ETW 버퍼: 공용\n" : L"ETW 버퍼: 코어별\n";
     if (st != ERROR_SUCCESS) {
         session_ = 0;
         if (error) {
@@ -527,6 +539,23 @@ void EtwCollector::SetFrameGenProviders(bool ipm, bool pcl) {
     }
 }
 
+bool EtwCollector::NarrowTargetFilter(uint32_t lockedPid, const uint32_t* pids, size_t count) {
+    // 이미 PID 필터가 걸려 있으면(대상 프로세스 8개 이하) 할 일이 없다
+    if (session_ == 0 || filterPidCount_ != 0 || lockedPid == 0) return false;
+    // 잠긴 PID 를 맨 앞에, 나머지는 트리 순서대로 8개까지. 같은 Tier 의 다른 PID 로 갈아타는 경우는
+    // 이 안에서만 가능해지지만, 화면 프레임을 내는 프로세스는 잠긴 PID 하나라 측정에는 영향이 없다
+    size_t n = 0;
+    filterPids_[n++] = lockedPid;
+    for (size_t k = 0; k < count && n < MAX_EVENT_FILTER_PID_COUNT; ++k)
+        if (pids[k] != 0 && pids[k] != lockedPid) filterPids_[n++] = pids[k];
+    filterPidCount_ = n;
+    EnableForTarget(kDxgi);
+    EnableForTarget(kD3d9);
+    if (wantIpm_) EnableForTarget(kIpm);
+    if (wantPcl_) EnableForTarget(kPcl);
+    return true;
+}
+
 bool EtwCollector::UpdatePresentStop() {
     if (presentStop_.load(std::memory_order_relaxed) || !sawDoNotWait_.load(std::memory_order_acquire)) return false;
     presentStop_.store(true, std::memory_order_release); // 이후 DO_NOT_WAIT Present 는 끝 이벤트로 성공을 확인한다
@@ -660,6 +689,7 @@ EtwCollector::Stats EtwCollector::GetStats() {
         if (ControlTraceW(session_, nullptr, p, EVENT_TRACE_CONTROL_QUERY) == ERROR_SUCCESS) {
             s.etwEventsLost = p->EventsLost;
             s.etwBuffersLost = p->RealTimeBuffersLost;
+            s.etwBuffers = p->NumberOfBuffers;
         }
     }
     return s;

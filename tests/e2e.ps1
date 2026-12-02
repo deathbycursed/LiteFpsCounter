@@ -27,7 +27,12 @@ $scenarios = @(
     @{ Name = "d3d11 dnw";     Args = @("d3d11", 1000, "dnw"); ExpectStop = $true },
     @{ Name = "gl";            Args = @("gl", $Fps) },
     @{ Name = "fg-pcl:4";      Args = @("d3d11", ($Fps * 4), "fg-pcl:4"); FgMul = 4 },
-    @{ Name = "fg-ipm:2";      Args = @("d3d11", ($Fps * 2), "fg-ipm:2"); FgMul = 2 }
+    @{ Name = "fg-ipm:2";      Args = @("d3d11", ($Fps * 2), "fg-ipm:2"); FgMul = 2 },
+    # 프로세스 11개짜리 대상 + 대상 밖에서 4배 fps 로 그리는 렌더러: 소스를 잡은 뒤 Provider PID 필터가 걸려
+    # 다른 렌더러의 Present 이벤트가 들어오지 않아야 한다 (초당 콜백 수가 대상 fps 근처)
+    @{ Name = "many-procs";    Args = @("d3d11", $Fps, "procs:10"); Noise = ($Fps * 4) },
+    # 비교용: 기존 코어별 ETW 버퍼 (버퍼 수 비교)
+    @{ Name = "d3d11 percpu";  Args = @("d3d11", $Fps); LfcArgs = @("--per-cpu-buffers") }
 )
 
 if ($Only.Count) { $scenarios = @($scenarios | Where-Object { $Only -contains $_.Name }) }
@@ -43,13 +48,22 @@ foreach ($s in $scenarios) {
 
     $extra = if ($s.Args.Count -gt 2) { @($s.Args[2..($s.Args.Count - 1)]) } else { @() }
     $a = @($s.Args[0], $s.Args[1], $Seconds, "`"$res`"") + $extra
+    # 대상 밖의 다른 렌더러 (대상 프로세스 트리에 들지 않음)
+    $noise = $null
+    if ($s.Noise) {
+        $noiseRes = Join-Path $Out "$tag.noise.txt"
+        $noise = Start-Process -FilePath $app -ArgumentList @("d3d11", $s.Noise, ($Seconds + 2), "`"$noiseRes`"") -PassThru -WorkingDirectory $Bin
+    }
     $p = Start-Process -FilePath $app -ArgumentList $a -PassThru -WorkingDirectory $Bin
     Start-Sleep -Milliseconds 800
     # 렌더러가 끝나기 1.5초 전에 측정을 멈춘다 (마지막 줄이 정상 렌더링 중의 값이 되도록)
     $measure = [int][Math]::Max(3, $Seconds - 2.5)
-    $q = Start-Process -FilePath $lfc -ArgumentList @("--target-pid", $p.Id, "--log", "`"$log`"", "--exit-after", $measure) -PassThru
+    $lfcArgs = @("--target-pid", $p.Id, "--log", "`"$log`"", "--exit-after", $measure)
+    if ($s.LfcArgs) { $lfcArgs += $s.LfcArgs }
+    $q = Start-Process -FilePath $lfc -ArgumentList $lfcArgs -PassThru
     $q.WaitForExit()
     $p.WaitForExit()
+    if ($noise) { $noise.WaitForExit() }
 
     $ok = $true
     $warn = $false
@@ -81,6 +95,10 @@ foreach ($s in $scenarios) {
             } else { $ok = $false; $note = "FPS 차이 {0:P1}" -f $err }
         }
     }
+    if ($s.Noise) {
+        if ($last -notmatch 'pf=8\b') { $ok = $false; $note += " Provider PID 필터 안 걸림" }
+        if ($cbRate -ge ($refFps + $s.Noise / 2)) { $ok = $false; $note += " 다른 렌더러 이벤트가 들어옴" }
+    }
     if ($s.ExpectStop -and $last -notmatch 'stop=1') { $ok = $false; $note += " Present 끝 이벤트 구독 안 됨" }
     if ($s.FgMul) {
         if ($last -notmatch "fg=x$($s.FgMul)") { $ok = $false; $note += " 프레임 생성 x$($s.FgMul) 미검출" }
@@ -91,7 +109,7 @@ foreach ($s in $scenarios) {
         $dumps += "--- $($s.Name): $($ref.Trim())"
         $dumps += @($lines | Select-Object -Last 3)
     }
-    $rows += [pscustomobject]@{ 시나리오 = $s.Name; 렌더러 = $refFps; LiteFpsCounter = $gotFps; "콜백/s" = $cbRate; 결과 = $(if (-not $ok) { "FAIL" } elseif ($warn) { "주의" } else { "OK" }); 비고 = $note.Trim() }
+    $rows += [pscustomobject]@{ 시나리오 = $s.Name; 렌더러 = $refFps; LiteFpsCounter = $gotFps; "콜백/s" = $cbRate; 버퍼 = $(if ($last -match 'buf=(\d+)') { [int]$Matches[1] } else { "-" }); 결과 = $(if (-not $ok) { "FAIL" } elseif ($warn) { "주의" } else { "OK" }); 비고 = $note.Trim() }
 }
 Write-Host "LiteFpsCounter: $lfc"
 $rows | Format-Table -AutoSize | Out-String -Width 200 | Write-Host

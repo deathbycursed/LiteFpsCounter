@@ -9,6 +9,8 @@
 // dnw: (d3d11) 수직 동기(SyncInterval 1) + DXGI_PRESENT_DO_NOT_WAIT 로 Present 하고, 대기열이 차서
 //      DXGI_ERROR_WAS_STILL_DRAWING 이 나오면 될 때까지 다시 부른다 (실패한 Present 를 세지 않는지 확인).
 //      화면 주사율보다 높은 fps 를 주면 실패가 많이 난다. 기준값은 성공한 Present 시각으로 계산한다.
+// procs:N: 아무것도 안 하는 자식 프로세스 N 개를 띄운다 (브라우저·Electron 앱처럼 프로세스가 많은 대상 흉내.
+//          8개를 넘으면 LiteFpsCounter 는 Provider PID 필터 없이 시작했다가 소스를 잡으면 필터를 건다)
 #include <windows.h>
 #include <timeapi.h>
 #include <d3d11.h>
@@ -202,8 +204,13 @@ static void Analyze(const std::vector<uint64_t>& ts, double freq, double* fps1s,
 }
 
 int wmain(int argc, wchar_t** argv) {
+    // procs:N 가 띄운 자식 프로세스: 정해진 시간 동안 기다리기만 한다
+    if (argc >= 3 && wcscmp(argv[1], L"child") == 0) {
+        Sleep(static_cast<DWORD>(_wtof(argv[2]) * 1000.0));
+        return 0;
+    }
     if (argc < 5) {
-        std::printf("usage: lfc_testapp <d3d11|gl> <fps> <seconds> <out> [stutter] [ptest] [dnw] [fg-pcl:N|fg-ipm:N]\n");
+        std::printf("usage: lfc_testapp <d3d11|gl> <fps> <seconds> <out> [stutter] [ptest] [dnw] [procs:N] [fg-pcl:N|fg-ipm:N]\n");
         return 2;
     }
     const std::wstring mode = argv[1];
@@ -212,12 +219,29 @@ int wmain(int argc, wchar_t** argv) {
     const std::wstring outPath = argv[4];
     bool stutter = false, presentTest = false, doNotWait = false;
     int fgPcl = 0, fgIpm = 0; // 배율 (0 = 끔)
+    int procs = 0;
     for (int i = 5; i < argc; ++i) {
         if (wcscmp(argv[i], L"stutter") == 0) stutter = true;
         else if (wcscmp(argv[i], L"ptest") == 0) presentTest = true;
         else if (wcscmp(argv[i], L"dnw") == 0) doNotWait = true;
         else if (wcsncmp(argv[i], L"fg-pcl:", 7) == 0) fgPcl = _wtoi(argv[i] + 7);
         else if (wcsncmp(argv[i], L"fg-ipm:", 7) == 0) fgIpm = _wtoi(argv[i] + 7);
+        else if (wcsncmp(argv[i], L"procs:", 6) == 0) procs = _wtoi(argv[i] + 6);
+    }
+    // 자식 프로세스는 창보다 먼저 띄운다 (측정을 시작할 때 이미 프로세스 트리에 들어 있도록)
+    std::vector<HANDLE> children;
+    wchar_t self[MAX_PATH] = {};
+    GetModuleFileNameW(nullptr, self, MAX_PATH);
+    for (int i = 0; i < procs; ++i) {
+        wchar_t cmd[MAX_PATH + 64];
+        swprintf_s(cmd, L"\"%s\" child %.0f", self, seconds + 5.0);
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        if (CreateProcessW(self, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+            CloseHandle(pi.hThread);
+            children.push_back(pi.hProcess);
+        }
     }
     REGHANDLE ipm = 0;
     if (fgPcl > 1) TraceLoggingRegister(g_pcl);
@@ -356,6 +380,10 @@ int wmain(int argc, wchar_t** argv) {
     DestroyWindow(hwnd);
     if (fgPcl > 1) TraceLoggingUnregister(g_pcl);
     if (ipm) EventUnregister(ipm);
+    for (HANDLE h : children) {
+        TerminateProcess(h, 0);
+        CloseHandle(h);
+    }
     timeEndPeriod(1);
     return 0;
 }

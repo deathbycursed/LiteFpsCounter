@@ -79,6 +79,15 @@ public:
     void SetFrameGenProviders(bool ipm, bool pcl);
     // 메인 스레드: 소스 잠금 후 불필요한 Provider 끄기 (Tier 0 → DxgKrnl·DWM 끔, Tier 1 → DWM 끔)
     void TrimProviders(int lockedTier);
+    // 메인 스레드: 런타임 Present(DXGI/D3D9) 소스로 잠긴 뒤 호출. 프로세스가 8개를 넘어 Provider PID 필터 없이
+    // 켰던 대상(브라우저·Electron 앱 등)이면, 잠긴 PID 를 넣은 8개로 필터를 걸어 다시 켠다.
+    // 그러면 다른 앱(배경화면·영상·다른 게임 등)의 DXGI/D3D9 Present 이벤트가 아예 생기지 않는다. 다시 켰으면 true
+    bool NarrowTargetFilter(uint32_t lockedPid, const uint32_t* pids, size_t count);
+    // Provider 측 PID 필터에 넣은 PID 수 (0 = 필터 없음, 콜백에서 거름)
+    size_t ProviderPidFilterCount() const { return filterPidCount_; }
+    // 진단: 시작 전에 부르면 공용 버퍼 대신 기존 코어별 ETW 버퍼로 세션을 만든다 (비교용)
+    void SetPerCpuBuffers(bool on) { perCpuBuffers_ = on; }
+    bool SharedBuffers() const { return sharedBuffers_; }
     // 메인 스레드: 측정 일시정지 (프로세스 DLL 감시를 뺀 모든 Provider 끔)
     void DisableAll();
     // 메인 스레드: 대상이 DO_NOT_WAIT Present 를 쓰는 것이 보이면 Present 끝 이벤트(성공 여부)도 구독한다.
@@ -111,6 +120,7 @@ public:
         uint64_t frameTypes = 0;  // Intel-PresentMon 프레임 종류 이벤트
         ULONG etwEventsLost = 0;  // 세션 레벨 손실
         ULONG etwBuffersLost = 0;
+        ULONG etwBuffers = 0;     // 세션이 잡은 버퍼 수 (커널 메모리 = 이 수 × 8 KB)
     };
     Stats GetStats();
 
@@ -164,6 +174,8 @@ private:
     uint32_t filterPids_[MAX_EVENT_FILTER_PID_COUNT] = {};
     size_t filterPidCount_ = 0;
     bool wantIpm_ = false, wantPcl_ = false;
+    bool perCpuBuffers_ = false; // 진단 옵션
+    bool sharedBuffers_ = false; // 공용 버퍼로 세션을 만들었음
     TRACEHANDLE session_ = 0;
     TRACEHANDLE consumer_ = INVALID_PROCESSTRACE_HANDLE;
     HANDLE thread_ = nullptr;

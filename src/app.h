@@ -20,6 +20,7 @@ struct AppOptions {
     uint32_t exitAfterSec = 0; // 진단: N초 후 정상 종료
     uint32_t targetPid = 0;    // 진단: 포그라운드 대신 이 PID 의 창을 측정 대상으로 고정
     bool quietStart = false;   // --autostart: 로그온 자동 실행 시 시작 알림 생략
+    bool perCpuBuffers = false; // 진단: 공용 버퍼 대신 코어별 ETW 버퍼 (비교용)
     bool Status() const { return cli || !logPath.empty(); }
 };
 

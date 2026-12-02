@@ -14,3 +14,12 @@ config.ini
 config.ini.tmp
 portable.flag
 *.log
+
+# Visual Studio "폴더 열기" / VS Code CMake 출력, 개인 설정
+out/
+.vscode/
+CMakeUserPresets.json
+
+# 릴리스 패키지 (Actions 가 만든다)
+pkg/
+*.zip

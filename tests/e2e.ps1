@@ -1,0 +1,72 @@
+# 실측 검증: 고정 FPS 렌더러(lfc_testapp)를 여러 모드로 띄우고 LiteFpsCounter 가 잰 FPS 와 비교한다.
+#   관리자 PowerShell 에서:  .\tests\e2e.ps1            (빌드 폴더 기본값 build\Release)
+#                           .\tests\e2e.ps1 -Bin C:\b\Release -Fps 120
+# 시나리오마다 렌더러를 띄우고 LiteFpsCounter 를 --target-pid 로 그 렌더러에 고정해 --log 로 기록한 뒤,
+# 마지막 측정 줄의 FPS 를 렌더러 자체 값과 비교한다. 실패가 있으면 종료 코드 1.
+param(
+    [string]$Bin = "build\Release",
+    [double]$Fps = 50,        # 기본 시나리오 목표 FPS (모니터 주사율보다 낮게)
+    [double]$Seconds = 12,    # 시나리오당 렌더러 실행 시간
+    [string]$Out = ""         # 로그 폴더 (기본: 임시 폴더)
+)
+$ErrorActionPreference = "Stop"
+$Bin = (Resolve-Path $Bin).Path
+if (-not $Out) { $Out = Join-Path ([IO.Path]::GetTempPath()) ("lfc_e2e_" + [DateTime]::Now.ToString("yyyyMMdd_HHmmss")) }
+New-Item -ItemType Directory -Force -Path $Out | Out-Null
+$app = Join-Path $Bin "lfc_testapp.exe"
+$lfc = Join-Path $Bin "LiteFpsCounter.exe"
+
+# name, 렌더러 인수, 기대 조건
+$scenarios = @(
+    @{ Name = "d3d11";         Args = @("d3d11", $Fps) },
+    @{ Name = "d3d11 stutter"; Args = @("d3d11", $Fps, "stutter") },
+    @{ Name = "d3d11 ptest";   Args = @("d3d11", $Fps, "ptest") },
+    @{ Name = "d3d11 dnw";     Args = @("d3d11", 1000, "dnw"); ExpectStop = $true },
+    @{ Name = "gl";            Args = @("gl", $Fps) },
+    @{ Name = "fg-pcl:4";      Args = @("d3d11", ($Fps * 4), "fg-pcl:4"); FgMul = 4 },
+    @{ Name = "fg-ipm:2";      Args = @("d3d11", ($Fps * 2), "fg-ipm:2"); FgMul = 2 }
+)
+
+$failed = 0
+$rows = @()
+foreach ($s in $scenarios) {
+    $tag = ($s.Name -replace '[^a-z0-9]+', '_')
+    $res = Join-Path $Out "$tag.app.txt"
+    $log = Join-Path $Out "$tag.lfc.log"
+    Remove-Item $res, $log -ErrorAction SilentlyContinue
+
+    $extra = if ($s.Args.Count -gt 2) { @($s.Args[2..($s.Args.Count - 1)]) } else { @() }
+    $a = @($s.Args[0], $s.Args[1], $Seconds, "`"$res`"") + $extra
+    $p = Start-Process -FilePath $app -ArgumentList $a -PassThru -WorkingDirectory $Bin
+    Start-Sleep -Milliseconds 800
+    # 렌더러가 끝나기 1.5초 전에 측정을 멈춘다 (마지막 줄이 정상 렌더링 중의 값이 되도록)
+    $measure = [int][Math]::Max(3, $Seconds - 2.5)
+    $q = Start-Process -FilePath $lfc -ArgumentList @("--target-pid", $p.Id, "--log", "`"$log`"", "--exit-after", $measure) -PassThru
+    $q.WaitForExit()
+    $p.WaitForExit()
+
+    $ok = $true
+    $note = ""
+    $ref = if (Test-Path $res) { Get-Content $res -Raw } else { "" }
+    $lines = if (Test-Path $log) { @(Get-Content $log | Where-Object { $_ -match '^\[\d\d:\d\d:\d\d\]' }) } else { @() }
+    $refFps = if ($ref -match 'last1s_fps=([\d.]+)') { [double]$Matches[1] } else { -1 }
+    $last = if ($lines.Count) { $lines[-1] } else { "" }
+    $gotFps = if ($last -match 'FPS\s+(\d+)') { [int]$Matches[1] } else { -1 }
+    if ($refFps -le 0 -or $gotFps -lt 0) {
+        $ok = $false; $note = "결과 없음 (렌더러 또는 측정 실패)"
+    } else {
+        $err = [Math]::Abs($gotFps - $refFps) / $refFps
+        if ($err -gt 0.03) { $ok = $false; $note = "FPS 차이 {0:P1}" -f $err }
+    }
+    if ($s.ExpectStop -and $last -notmatch 'stop=1') { $ok = $false; $note += " Present 끝 이벤트 구독 안 됨" }
+    if ($s.FgMul) {
+        if ($last -notmatch "fg=x$($s.FgMul)") { $ok = $false; $note += " 프레임 생성 x$($s.FgMul) 미검출" }
+    }
+    if ($ref -match 'dnw_fails=(\d+)') { $note += " (DO_NOT_WAIT 실패 재시도 $($Matches[1])회)" }
+    if (-not $ok) { $failed++ }
+    $rows += [pscustomobject]@{ 시나리오 = $s.Name; 렌더러 = $refFps; LiteFpsCounter = $gotFps; 결과 = $(if ($ok) { "OK" } else { "FAIL" }); 비고 = $note.Trim() }
+}
+$rows | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
+Write-Host "로그: $Out"
+if ($failed) { Write-Host "$failed 개 실패"; exit 1 }
+Write-Host "모두 통과"

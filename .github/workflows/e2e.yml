@@ -1,0 +1,35 @@
+# 실측 검증 (수동 실행): Windows 러너에서 검증 렌더러를 띄우고 LiteFpsCounter 측정값과 비교한다.
+# 러너에 GPU 가 없으면 Microsoft Basic Render Driver(소프트웨어)로 그린다.
+name: E2E
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build
+        shell: cmd
+        run: call build.cmd Release
+
+      - name: Display
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_VideoController | Format-Table Name, CurrentRefreshRate, CurrentHorizontalResolution, CurrentVerticalResolution
+          whoami /groups | Select-String "High Mandatory" | ForEach-Object { "elevated: yes" }
+
+      - name: E2E
+        shell: pwsh
+        run: .\tests\e2e.ps1 -Bin build\Release -Fps 30 -Out e2e-logs
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: e2e-logs
+          path: e2e-logs

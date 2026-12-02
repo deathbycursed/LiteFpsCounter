@@ -6,6 +6,9 @@
 // fg-ipm:N: Intel XeFG 흉내. Present 마다 Intel-PresentMon PresentFrameType (실제 1 / 생성 50) 을 남긴다.
 // ptest: (d3d11) 매 프레임 실제 Present 앞에 DXGI_PRESENT_TEST 점검 호출을 한 번 더 한다 (화면에 안 나감).
 //        창이 가려졌을 때 점검 Present 를 반복하는 게임처럼, 프레임이 아닌 Present 를 세지 않는지 확인한다.
+// dnw: (d3d11) 수직 동기(SyncInterval 1) + DXGI_PRESENT_DO_NOT_WAIT 로 Present 하고, 대기열이 차서
+//      DXGI_ERROR_WAS_STILL_DRAWING 이 나오면 될 때까지 다시 부른다 (실패한 Present 를 세지 않는지 확인).
+//      화면 주사율보다 높은 fps 를 주면 실패가 많이 난다. 기준값은 성공한 Present 시각으로 계산한다.
 #include <windows.h>
 #include <timeapi.h>
 #include <d3d11.h>
@@ -65,6 +68,9 @@ struct D3D11Renderer : Renderer {
     IDXGISwapChain1* sc = nullptr;
     ID3D11RenderTargetView* rtv = nullptr;
     bool presentTest = false;
+    bool doNotWait = false;
+    uint64_t presentQpc = 0; // dnw: 성공한 Present 를 부르기 직전 시각
+    uint64_t dnwFails = 0;   // dnw: DXGI_ERROR_WAS_STILL_DRAWING 횟수
     ~D3D11Renderer() override {
         if (rtv) rtv->Release();
         if (sc) sc->Release();
@@ -105,7 +111,19 @@ struct D3D11Renderer : Renderer {
         ctx->OMSetRenderTargets(1, &rtv, nullptr);
         ctx->ClearRenderTargetView(rtv, c);
         if (presentTest) sc->Present(0, DXGI_PRESENT_TEST);
-        sc->Present(0, 0);
+        if (!doNotWait) {
+            sc->Present(0, 0);
+            return;
+        }
+        for (;;) {
+            const uint64_t q = Qpc();
+            if (sc->Present(1, DXGI_PRESENT_DO_NOT_WAIT) == DXGI_ERROR_WAS_STILL_DRAWING) {
+                ++dnwFails;
+                continue;
+            }
+            presentQpc = q;
+            break;
+        }
     }
 };
 
@@ -185,18 +203,19 @@ static void Analyze(const std::vector<uint64_t>& ts, double freq, double* fps1s,
 
 int wmain(int argc, wchar_t** argv) {
     if (argc < 5) {
-        std::printf("usage: lfc_testapp <d3d11|gl> <fps> <seconds> <out> [stutter] [ptest] [fg-pcl:N|fg-ipm:N]\n");
+        std::printf("usage: lfc_testapp <d3d11|gl> <fps> <seconds> <out> [stutter] [ptest] [dnw] [fg-pcl:N|fg-ipm:N]\n");
         return 2;
     }
     const std::wstring mode = argv[1];
     const double fps = _wtof(argv[2]);
     const double seconds = _wtof(argv[3]);
     const std::wstring outPath = argv[4];
-    bool stutter = false, presentTest = false;
+    bool stutter = false, presentTest = false, doNotWait = false;
     int fgPcl = 0, fgIpm = 0; // 배율 (0 = 끔)
     for (int i = 5; i < argc; ++i) {
         if (wcscmp(argv[i], L"stutter") == 0) stutter = true;
         else if (wcscmp(argv[i], L"ptest") == 0) presentTest = true;
+        else if (wcscmp(argv[i], L"dnw") == 0) doNotWait = true;
         else if (wcsncmp(argv[i], L"fg-pcl:", 7) == 0) fgPcl = _wtoi(argv[i] + 7);
         else if (wcsncmp(argv[i], L"fg-ipm:", 7) == 0) fgIpm = _wtoi(argv[i] + 7);
     }
@@ -246,12 +265,16 @@ int wmain(int argc, wchar_t** argv) {
                               r.right - r.left, r.bottom - r.top, nullptr, nullptr, wc.hInstance, nullptr);
 
     std::unique_ptr<Renderer> renderer;
+    D3D11Renderer* d3dRaw = nullptr;
     if (mode == L"gl") renderer = std::make_unique<GlRenderer>();
     else {
         auto d3d = std::make_unique<D3D11Renderer>();
         d3d->presentTest = presentTest;
+        d3d->doNotWait = doNotWait;
+        d3dRaw = d3d.get();
         renderer = std::move(d3d);
     }
+    const bool dnw = doNotWait && d3dRaw;
     if (!renderer->Init(hwnd)) {
         std::printf("renderer init failed\n");
         return 1;
@@ -312,6 +335,7 @@ int wmain(int argc, wchar_t** argv) {
             EventWrite(ipm, &kIpmFrameType, 2, d);
         }
         renderer->Frame(static_cast<float>((Qpc() - start) / freq));
+        if (dnw) presents.back() = d3dRaw->presentQpc; // 실패 재시도 뒤 실제로 성공한 Present 시각
         ++frame;
         next += periodTicks;
         if (stutter && frame % 240 == 0) next += stutterTicks;
@@ -323,9 +347,9 @@ int wmain(int argc, wchar_t** argv) {
     const double total = (presents.back() - presents.front()) / freq;
     FILE* f = nullptr;
     if (_wfopen_s(&f, outPath.c_str(), L"w") == 0 && f) {
-        std::fprintf(f, "mode=%ls target=%.0f pid=%lu frames=%zu duration=%.3f avgfps=%.2f last1s_fps=%.2f avg_ms=%.3f low1=%d low01=%d\n",
+        std::fprintf(f, "mode=%ls target=%.0f pid=%lu frames=%zu duration=%.3f avgfps=%.2f last1s_fps=%.2f avg_ms=%.3f low1=%d low01=%d dnw_fails=%llu\n",
                      mode.c_str(), fps, GetCurrentProcessId(), presents.size(), total, (presents.size() - 1) / total, fps1s,
-                     avgMs, low1, low01);
+                     avgMs, low1, low01, dnw ? static_cast<unsigned long long>(d3dRaw->dnwFails) : 0ull);
         std::fclose(f);
     }
     renderer.reset();

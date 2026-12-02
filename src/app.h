@@ -137,6 +137,8 @@ private:
     FrameGenState fg_;
     uint32_t tech_ = 0;           // 대상이 불러온 업스케일·프레임 생성 DLL (Tech::)
     bool targetObserved_ = false; // 대상이 DLL 감시 시작 후 실행됨 (= DLL 정보가 완전함)
+    uint64_t pclProbeUntil_ = 0;  // 먼저 실행된 게임: 이 시각(QPC)까지 Reflex 마커를 받아 프레임 생성 확인
+    uint64_t pclNextProbe_ = 0;   // 다음 확인 시작 시각
 
     HICON trayIconOn_ = nullptr;
     HICON trayIconOff_ = nullptr;

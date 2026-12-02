@@ -30,6 +30,8 @@ constexpr UINT kTrimDelayMs = 3000;  // 시작·대상 변경·설정 창 닫힘
 constexpr UINT kDrainDelayMs = 30;   // Flush 후 Consumer 스레드가 버퍼를 비울 시간
 constexpr double kIdleSec = 1.5;     // 4.2 유휴 판정
 constexpr double kRescanSec = 2.0;   // 소스 미확정 시 프로세스 트리 재스캔 주기
+constexpr double kPclProbeSec = 5.0;    // 먼저 실행된 게임: Reflex 마커로 프레임 생성을 확인하는 시간
+constexpr double kPclReprobeSec = 60.0; // 프레임 생성이 없었으면 이만큼 쉬었다가 다시 확인
 constexpr UINT kTrayId = 1;
 
 enum HotkeyId : int { kHkToggle = 1, kHkCorner = 2, kHkMode = 3, kHkReset = 4 };
@@ -532,6 +534,7 @@ void App::SetTarget(const TargetInfo& t) {
     ResetFrameGen();
     targetObserved_ = etw_->StartedAfterImageWatch(t.pid);
     tech_ = etw_->TechForPids(targetPidsSorted_.data(), targetPidsSorted_.size());
+    pclProbeUntil_ = pclNextProbe_ = 0; // 먼저 실행된 게임이면 바로 Reflex 확인 시작
     UpdateFrameGenProviders();
 
     tracker_.WatchTargetWindow(t.windowPid);
@@ -680,6 +683,10 @@ void App::OnDrain() {
                 if (heldCount_ < held_.size()) held_[heldCount_++] = chunk_[j];
             }
         }
+        // 대상이 DO_NOT_WAIT Present(실패할 수 있음)를 쓰면 Present 끝 이벤트도 받아 성공한 것만 센다
+        if (etw_->UpdatePresentStop() && opt_.Status())
+            ConsoleWrite(L">> 대상이 DO_NOT_WAIT Present 사용: Present 끝 이벤트(성공 여부) 구독 시작\n");
+
         std::sort(held_.begin(), held_.begin() + static_cast<ptrdiff_t>(heldCount_),
                   [](const FrameEvent& a, const FrameEvent& b) { return a.qpc < b.qpc; });
 
@@ -842,9 +849,23 @@ void App::UpdateFrameGenProviders() {
     if (!etw_ || !measuring_) return;
     // 생성 전 FPS·기술 이름을 볼 수 있는 설정일 때만 구독 (컴팩트 모드는 기술 이름을 그리지 않는다)
     const bool want = target_.valid && (cfg_.showBaseFps || (cfg_.showTech && !cfg_.compact));
-    // Reflex 마커는 프레임마다 여러 개라 이벤트가 많다: DLSS 프레임 생성 DLL 을 불러왔거나,
-    // 게임이 이 앱보다 먼저 실행돼 어떤 DLL 을 불러왔는지 모를 때만 받는다
-    const bool pcl = want && (!targetObserved_ || (tech_ & Tech::DlssFG) != 0);
+    // Reflex 마커는 프레임마다 여러 개(게임 안에서 기록됨)라 이벤트가 많다. 받는 경우:
+    //  - DLSS 프레임 생성 DLL 을 불러온 게임
+    //  - 이 앱보다 먼저 실행돼 어떤 DLL 을 불러왔는지 모르는 게임: 잠깐(kPclProbeSec) 받아 보고
+    //    Reflex 로 프레임 생성이 확인되면 계속, 아니면 끄고 kPclReprobeSec 뒤에 다시 확인
+    bool pcl = false;
+    if (want && (tech_ & Tech::DlssFG) != 0) {
+        pcl = true;
+    } else if (want && !targetObserved_) {
+        const uint64_t now = QpcNow(), freq = QpcFrequency();
+        const bool reflexFg = fg_.active && baseSource_ == BaseSource::Marker && markerOrigin_ == MarkerOrigin::ReflexPcl;
+        if (reflexFg) pclProbeUntil_ = now + static_cast<uint64_t>(kPclProbeSec * freq); // 쓰는 동안은 계속 받는다
+        if (now >= pclProbeUntil_ && now >= pclNextProbe_) {
+            pclProbeUntil_ = now + static_cast<uint64_t>(kPclProbeSec * freq);
+            pclNextProbe_ = pclProbeUntil_ + static_cast<uint64_t>(kPclReprobeSec * freq);
+        }
+        pcl = now < pclProbeUntil_;
+    }
     etw_->SetFrameGenProviders(want, pcl);
 }
 
@@ -880,10 +901,13 @@ void App::PrintStatus(uint64_t nowQpc) {
     QueryThreadCycleTime(GetCurrentThread(), &cyc);
     const ULONG64 dCyc = cyc - lastStatusCycles_;
     lastStatusCycles_ = cyc;
-    swprintf_s(line, L" | base=%s %s 1%%=%s fg=%s%d tech='%s' mk=%llu ft=%llu obs=%d prov=%d | ui=%lluK fgev=%u\n",
+    swprintf_s(line,
+               L" | base=%s %s 1%%=%s fg=%s%d tech='%s' mk=%llu ft=%llu obs=%d pcl=%d pre=%zu stop=%d prov=%d | ui=%lluK fgev=%u\n",
                bsrc, Pad3(baseSnap_.hasData, baseSnap_.fps).c_str(), Pad3(baseSnap_.low1Valid, baseSnap_.low1).c_str(),
                fg_.active ? L"x" : L"-", fg_.active ? fg_.multiplier : 0, TechLabel(tech_, fgTag_, fg_).c_str(),
-               st.markers, st.frameTypes, targetObserved_ ? 1 : 0, etw_->EnabledCount(), dCyc / 1000, foregroundEvents_);
+               st.markers, st.frameTypes, targetObserved_ ? 1 : 0, etw_->PclEnabled() ? 1 : 0,
+               etw_->PreexistingCount(), etw_->PresentStopEnabled() ? 1 : 0, etw_->EnabledCount(), dCyc / 1000,
+               foregroundEvents_);
     out += line;
     ConsoleWrite(out);
 }

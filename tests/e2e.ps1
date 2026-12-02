@@ -7,7 +7,9 @@ param(
     [string]$Bin = "build\Release",
     [double]$Fps = 50,        # 기본 시나리오 목표 FPS (모니터 주사율보다 낮게)
     [double]$Seconds = 12,    # 시나리오당 렌더러 실행 시간
-    [string]$Out = ""         # 로그 폴더 (기본: 임시 폴더)
+    [string]$Out = "",        # 로그 폴더 (기본: 임시 폴더)
+    [string]$Lfc = "",        # 측정할 LiteFpsCounter.exe (기본: $Bin 의 것. 이전 릴리즈와 비교할 때)
+    [string[]]$Only = @()     # 이 이름의 시나리오만 실행 (예: -Only gl,d3d11)
 )
 $ErrorActionPreference = "Stop"
 $Bin = (Resolve-Path $Bin).Path
@@ -15,7 +17,7 @@ if (-not $Out) { $Out = Join-Path ([IO.Path]::GetTempPath()) ("lfc_e2e_" + [Date
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 $Out = (Resolve-Path $Out).Path   # 렌더러는 빌드 폴더에서 실행되므로 절대 경로로
 $app = Join-Path $Bin "lfc_testapp.exe"
-$lfc = Join-Path $Bin "LiteFpsCounter.exe"
+$lfc = if ($Lfc) { (Resolve-Path $Lfc).Path } else { Join-Path $Bin "LiteFpsCounter.exe" }
 
 # name, 렌더러 인수, 기대 조건
 $scenarios = @(
@@ -28,8 +30,11 @@ $scenarios = @(
     @{ Name = "fg-ipm:2";      Args = @("d3d11", ($Fps * 2), "fg-ipm:2"); FgMul = 2 }
 )
 
+if ($Only.Count) { $scenarios = @($scenarios | Where-Object { $Only -contains $_.Name }) }
+
 $failed = 0
 $rows = @()
+$dumps = @()
 foreach ($s in $scenarios) {
     $tag = ($s.Name -replace '[^a-z0-9]+', '_')
     $res = Join-Path $Out "$tag.app.txt"
@@ -65,10 +70,16 @@ foreach ($s in $scenarios) {
         if ($last -notmatch "fg=x$($s.FgMul)") { $ok = $false; $note += " 프레임 생성 x$($s.FgMul) 미검출" }
     }
     if ($ref -match 'dnw_fails=(\d+)') { $note += " (DO_NOT_WAIT 실패 재시도 $($Matches[1])회)" }
-    if (-not $ok) { $failed++ }
+    if (-not $ok) {
+        $failed++
+        $dumps += "--- $($s.Name): $($ref.Trim())"
+        $dumps += @($lines | Select-Object -Last 3)
+    }
     $rows += [pscustomobject]@{ 시나리오 = $s.Name; 렌더러 = $refFps; LiteFpsCounter = $gotFps; 결과 = $(if ($ok) { "OK" } else { "FAIL" }); 비고 = $note.Trim() }
 }
+Write-Host "LiteFpsCounter: $lfc"
 $rows | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
+if ($dumps.Count) { Write-Host "실패 시나리오의 렌더러 결과와 마지막 측정 줄:"; $dumps | ForEach-Object { Write-Host $_ } }
 Write-Host "로그: $Out"
 if ($failed) { Write-Host "$failed 개 실패"; exit 1 }
 Write-Host "모두 통과"

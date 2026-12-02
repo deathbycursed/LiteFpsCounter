@@ -232,7 +232,7 @@ flowchart LR
 경로가 길어 `MAX_PATH`에 걸리면 `$env:LFC_BUILD_DIR = "C:\b"`처럼 짧은 빌드 폴더를 지정하세요.
 UI만 고칠 때는 `-DLFC_DEV_ALLOW_NO_ETW=ON`으로 빌드하면 관리자 권한(ETW) 없이 트레이 · 오버레이가 뜹니다.
 
-**실측 검증**: 관리자 PowerShell에서 `.\tests\e2e.ps1` 을 실행하면 검증 렌더러를 여러 모드(일반 · 스터터 · 점검용 Present · `DO_NOT_WAIT` · OpenGL · 프레임 생성 ×4 / ×2)로 띄우고 LiteFpsCounter 측정값과 비교합니다. push 마다 GitHub Actions(Windows)에서 빌드와 단위 테스트가 돌아갑니다.
+**실측 검증**: 관리자 PowerShell에서 `.\tests\e2e.ps1` 을 실행하면 검증 렌더러를 여러 모드(일반 · 스터터 · 점검용 Present · `DO_NOT_WAIT` · OpenGL · 프레임 생성 ×4 / ×2)로 띄우고 LiteFpsCounter 측정값과 비교합니다. push 마다 GitHub Actions(Windows)에서 빌드와 단위 테스트가, 코드가 바뀐 push 에서는 이 실측 검증까지 돌아갑니다 (최신 릴리즈와 초당 ETW 이벤트 수도 비교).
 
 <details>
 <summary><b>진단 옵션 · 프로젝트 구조</b></summary>
